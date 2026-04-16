@@ -1,0 +1,13 @@
+# GrubMatch — Netlify configuration
+# This file tells Netlify where to find the serverless functions.
+# Do NOT delete this file — without it, /.netlify/functions/google will 404.
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"

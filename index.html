@@ -1,0 +1,2145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>GrubMatch</title>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
+
+<script type="module">
+import { initializeApp }   from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import {
+  getFirestore, doc, collection, setDoc, getDoc, getDocs,
+  onSnapshot, updateDoc, serverTimestamp, arrayUnion
+} from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getAuth, signInAnonymously, onAuthStateChanged }
+  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+
+// ── FIREBASE CONFIG ───────────────────────────────────────────────────────────
+const firebaseConfig = {
+  apiKey: "AIzaSyDM8PtY1XkrxL8eLu88TI_o9JBlLm_s44M",
+  authDomain: "grubmatch-2740b.firebaseapp.com",
+  projectId: "grubmatch-2740b",
+  storageBucket: "grubmatch-2740b.firebasestorage.app",
+  messagingSenderId: "956270216776",
+  appId: "1:956270216776:web:41e75370a6d28c3a117a7d",
+  measurementId: "G-WR1BNJZ0JD"
+};
+
+const fireApp = initializeApp(firebaseConfig);
+const db      = getFirestore(fireApp);
+const auth    = getAuth(fireApp);
+
+// ── PLAYER ID ─────────────────────────────────────────────────────────────────
+// Uses Firebase Anonymous Auth UID as the stable player identity.
+// signInAnonymously() is called once on load; the resulting UID is cached in
+// sessionStorage so a page refresh reuses the same anonymous session without
+// creating a new Firebase Auth user.
+//
+// A temporary UUID covers the gap between page load and auth resolution —
+// in practice this resolves in <200ms and the user hasn't tapped anything yet.
+let PLAYER_ID = (() => {
+  const cached = sessionStorage.getItem("gm_pid");
+  return cached || crypto.randomUUID(); // replaced by Firebase UID once auth resolves
+})();
+
+// Sign in anonymously as early as possible so the UID is ready before the
+// user taps "Create Session" or "Join Session".
+signInAnonymously(auth).catch(e => console.warn("Anonymous auth failed:", e.message));
+
+onAuthStateChanged(auth, user => {
+  if (user) {
+    PLAYER_ID = user.uid;
+    sessionStorage.setItem("gm_pid", user.uid);
+    // Sync into state if auth resolves after S was already initialised
+    if (S) S.playerId = user.uid;
+    console.log("✅ Anonymous auth resolved — UID:", user.uid.slice(0, 8) + "…");
+  }
+});
+
+// waitForAuth() — resolves with the current Firebase user once anonymous auth
+// has completed. Called at the start of createSession() and joinSession() to
+// guarantee S.playerId is the real Firebase UID before any Firestore write.
+// Times out after 5 seconds and falls back to the cached temp UUID so the
+// app still works if auth is unavailable (e.g. no internet on load).
+function waitForAuth() {
+  return new Promise(resolve => {
+    const user = auth.currentUser;
+    if (user) { resolve(user); return; }
+    const unsub = onAuthStateChanged(auth, u => {
+      if (u) { unsub(); resolve(u); }
+    });
+    setTimeout(() => { unsub(); resolve(null); }, 5000);
+  });
+}
+
+// ── STATE ─────────────────────────────────────────────────────────────────────
+let S = {
+  sessionCode:     null,
+  playerId:        PLAYER_ID,
+  isHost:          false,
+  userName:        null,
+  radius:          1,
+  cuisine:         "",
+  price:           0,
+  userLat:         null,
+  userLng:         null,
+  searchLat:       null,
+  searchLng:       null,
+  milesApart:      0,
+  matchThreshold:  2,
+  maxPlayers:      8,
+  players:         {},
+  restaurants:     [],
+  batches:         [],
+  currentBatch:    0,
+  currentCardIndex:0,
+  myLikes:         [],
+  batchDecisions:  [],
+  totalLiked:      0,
+  totalPassed:     0,
+  isDragging:      false,
+  dragStartX:      0,
+  dragCurrentX:    0,
+  unsubscribeFns:  [],
+  waitingForPartner: false,
+  swiping:         false,
+  listVersion:     0,
+  previousRadius:  null,
+  batchGeneration: 0,
+  matchedByNames:  [],
+  matchedRestaurant: null,          // stored for share functionality
+};
+
+// ── GEOGRAPHIC HELPERS ────────────────────────────────────────────────────────
+// Generalised centroid — handles N ≥ 1 locations via 3D vector averaging.
+// N=2 is mathematically identical to the previous midpoint() function.
+function centroid(coords) {
+  const toRad = d => d * Math.PI / 180;
+  const toDeg = r => r * 180 / Math.PI;
+  let x = 0, y = 0, z = 0;
+  for (const { lat, lng } of coords) {
+    const φ = toRad(lat), λ = toRad(lng);
+    x += Math.cos(φ) * Math.cos(λ);
+    y += Math.cos(φ) * Math.sin(λ);
+    z += Math.sin(φ);
+  }
+  const n = coords.length;
+  x /= n; y /= n; z /= n;
+  return { lat: toDeg(Math.atan2(z, Math.sqrt(x*x + y*y))), lng: toDeg(Math.atan2(y, x)) };
+}
+
+// Haversine distance between two coordinates (miles).
+function milesApart(lat1, lng1, lat2, lng2) {
+  const R = 3958.8;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2 +
+    Math.cos(lat1 * Math.PI/180) * Math.cos(lat2 * Math.PI/180) * Math.sin(dLng/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+// Maximum pairwise distance across all N players.
+// Used for meetUp sessions to set the effective search radius floor.
+function maxPairwiseMiles(players) {
+  const coords = Object.values(players).filter(p => p.lat != null && p.lng != null);
+  if (coords.length < 2) return 0;
+  let max = 0;
+  for (let i = 0; i < coords.length; i++)
+    for (let j = i + 1; j < coords.length; j++) {
+      const d = milesApart(coords[i].lat, coords[i].lng, coords[j].lat, coords[j].lng);
+      if (d > max) max = d;
+    }
+  return max;
+}
+
+// ── GOOGLE PLACES FETCH ───────────────────────────────────────────────────────
+// _lastFetchError is set on every failed fetch so callers can surface the
+// real reason in a persistent UI element (e.g. lobby error banner) rather
+// than relying solely on the auto-dismissing toast.
+let _lastFetchError = "";
+
+async function fetchRestaurants(lat, lng, radiusMiles, cuisine, price) {
+  _lastFetchError = "";
+  try {
+    // Guard: NaN coordinates produce a silent Google API rejection.
+    // This happens when no players have valid GPS data in S.players.
+    if (!isFinite(lat) || !isFinite(lng)) {
+      throw new Error("Location data missing — ask all members to re-enter their location");
+    }
+    const params = new URLSearchParams({
+      lat, lng, radius: radiusMiles,
+      ...(cuisine ? { term: cuisine } : {}),
+      ...(price && price > 0 ? { price } : {}),
+    });
+    console.log("[fetchRestaurants] GET", params.toString());
+    const res = await fetch(`/.netlify/functions/google?${params}`);
+    if (!res.ok) {
+      let detail = "";
+      try { detail = (await res.json()).error || ""; } catch { detail = await res.text().catch(() => ""); }
+      throw new Error(`Function error (${res.status})${detail ? ": " + detail : ""}`);
+    }
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    return data.restaurants || [];
+  } catch(e) {
+    _lastFetchError = e.message;
+    showToast("⚠️ " + e.message, 6000);
+    console.error("[fetchRestaurants]", e.message);
+    return null;
+  }
+}
+
+// ── GPS / LOCATION ────────────────────────────────────────────────────────────
+async function getLocation(mode, screenId) {
+  if (mode === "manual") {
+    const inputId = screenId === "setup" ? "manual-location-input" : "join-manual-location-input";
+    const val = document.getElementById(inputId)?.value?.trim();
+    if (!val) { showToast("⚠️ Please enter a city, address, or zip code"); return null; }
+    return geocodeCity(val);
+  }
+  if (navigator.permissions) {
+    try {
+      const perm = await navigator.permissions.query({ name: "geolocation" });
+      if (perm.state === "denied") {
+        showToast("📍 Location blocked — enable in browser settings or use manual entry");
+        return null;
+      }
+    } catch { /* permissions API not supported */ }
+  }
+  if (!navigator.geolocation) { showToast("📍 GPS not available — please use manual entry"); return null; }
+  return new Promise(resolve => {
+    navigator.geolocation.getCurrentPosition(
+      pos => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+      err => {
+        if (err.code === 1)      showToast("📍 Location permission denied — use manual entry below");
+        else if (err.code === 2) showToast("📍 Location unavailable — use manual entry below");
+        else                     showToast("📍 Location timed out — use manual entry below");
+        resolve(null);
+      },
+      { timeout: 15000, maximumAge: 60000, enableHighAccuracy: false }
+    );
+  });
+}
+
+async function geocodeCity(query) {
+  try {
+    const res = await fetch(`/.netlify/functions/google?${new URLSearchParams({ geocode: query })}`);
+    if (!res.ok) {
+      let detail = "";
+      try { detail = (await res.json()).error || ""; } catch { detail = await res.text().catch(() => ""); }
+      throw new Error(`Location service error (${res.status})${detail ? ": " + detail : ""}`);
+    }
+    const data = await res.json();
+    if (data.error) { showToast(`⚠️ ${data.error}`, 5000); return null; }
+    if (data.lat != null && data.lng != null) return { lat: Number(data.lat), lng: Number(data.lng) };
+    showToast(`⚠️ Couldn't find "${query}" — try adding city or zip`, 5000);
+    return null;
+  } catch(e) {
+    showToast("⚠️ " + e.message, 6000);
+    console.error("geocodeCity:", e.message);
+    return null;
+  }
+}
+
+// ── FIRESTORE REFS ────────────────────────────────────────────────────────────
+const sessionRef = code       => doc(db, "sessions", code);
+const playersCol = code       => collection(db, "sessions", code, "players");
+const playerRef  = (code,pid) => doc(db, "sessions", code, "players", pid);
+
+// ── FIRESTORE WRITES ──────────────────────────────────────────────────────────
+async function createSessionDoc(code) {
+  await setDoc(sessionRef(code), {
+    createdAt:       serverTimestamp(),
+    sessionType:     "auto",   // kept for Firestore security rule compatibility
+    radius:          S.radius,
+    cuisine:         S.cuisine,
+    price:           S.price,
+    status:          "lobby",
+    matchedIndex:    null,
+    matchedByNames:  [],
+    restaurantList:  null,
+    listVersion:     0,
+    maxPlayers:      S.maxPlayers,
+    matchThreshold:  S.matchThreshold,
+    hostPlayerId:    S.playerId,
+    searchLat:       null,
+    searchLng:       null,
+    milesApart:      null,
+    currentBatch:    0,
+    batchGeneration: 0,
+    donePlayerIds:   [],
+  });
+}
+
+// Creates or updates a player document in the session's players subcollection.
+async function createPlayerDoc(code, pid, name, lat, lng) {
+  await setDoc(playerRef(code, pid), {
+    name,
+    lat,
+    lng,
+    likes:    [],
+    batch:    0,
+    done:     false,
+    joinedAt: serverTimestamp(),
+  });
+}
+
+// Validates the session before a player joins; returns session data or false.
+async function joinSessionDoc(code) {
+  const snap = await getDoc(sessionRef(code));
+  if (!snap.exists()) { showToast("❌ Session not found"); return false; }
+  const data = snap.data();
+  if (data.status !== "lobby") { showToast("❌ This session has already started"); return false; }
+  const playersSnap = await getDocs(playersCol(code));
+  if (playersSnap.size >= data.maxPlayers) { showToast("❌ Session is full (max 8 members)"); return false; }
+  return data;
+}
+
+// Writes this player's likes to their subcollection doc, then atomically
+// appends their ID to donePlayerIds on the root doc. arrayUnion prevents
+// duplicates and avoids the read-modify-write race condition of boolean flags.
+async function pushMyLikes() {
+  await updateDoc(playerRef(S.sessionCode, S.playerId), {
+    likes: S.myLikes,
+    batch: S.currentBatch,
+    done:  true,
+  });
+  await updateDoc(sessionRef(S.sessionCode), {
+    donePlayerIds: arrayUnion(S.playerId),
+  });
+}
+
+// Advances to the next batch. Resets donePlayerIds to [] and increments
+// batchGeneration so the done-check in the root listener ignores stale triggers.
+async function advanceBatch(newBatch, newRadius, restaurantList) {
+  const update = {
+    currentBatch:    newBatch,
+    donePlayerIds:   [],
+    batchGeneration: S.batchGeneration + 1,
+  };
+  if (newRadius)      update.radius         = newRadius;
+  if (restaurantList) update.restaurantList = restaurantList;
+  if (restaurantList) update.listVersion    = (S.listVersion || 0) + 1;
+
+  // Reset player subcollection done flags so the next batch starts clean.
+  // donePlayerIds on the root doc is reset above; the player doc's done:true
+  // field must also be cleared so pushMyLikes correctly re-marks each player done.
+  const playerResets = Object.keys(S.players).map(pid =>
+    updateDoc(playerRef(S.sessionCode, pid), { done: false, batch: newBatch })
+      .catch(e => console.warn(`[advanceBatch] reset player ${pid.slice(0,8)} failed:`, e.message))
+  );
+
+  await Promise.all([
+    withTimeout(updateDoc(sessionRef(S.sessionCode), update), 10000, "advanceBatch"),
+    ...playerResets,
+  ]);
+  S.batchGeneration += 1;
+  if (restaurantList) S.listVersion = (S.listVersion || 0) + 1;
+  console.log(`[advanceBatch] → batch ${newBatch} gen ${S.batchGeneration}`);
+}
+
+async function writeMatch(idx, likedByNames) {
+  await withTimeout(
+    updateDoc(sessionRef(S.sessionCode), {
+      status:         "matched",
+      matchedIndex:   idx,
+      matchedByNames: likedByNames || [],
+    }),
+    10000, "writeMatch"
+  );
+}
+
+// Soft reset — preserves all player subcollection docs; clears only session-level
+// state. All connected devices return to lobby via their root listener.
+async function resetSessionToLobby() {
+  try {
+    await updateDoc(sessionRef(S.sessionCode), {
+      status:          "lobby",
+      restaurantList:  null,
+      listVersion:     0,
+      searchLat:       null,
+      searchLng:       null,
+      milesApart:      null,
+      donePlayerIds:   [],
+      batchGeneration: 0,
+      currentBatch:    0,
+    });
+  } catch(e) {
+    console.error("resetSessionToLobby failed:", e);
+  }
+}
+
+// ── TIMEOUT HELPER ───────────────────────────────────────────────────────────
+// Wraps any promise with a hard timeout. If the promise neither resolves nor
+// rejects within ms milliseconds, it rejects with a descriptive error.
+// Applied to all Firestore writes in startMatching() to guarantee the loading
+// overlay always closes — even when the SDK silently queues writes offline or
+// a security rules check hangs.
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`Timed out after ${ms/1000}s (${label})`)), ms)
+    ),
+  ]);
+}
+
+// ── LISTEN SESSION ────────────────────────────────────────────────────────────
+// Two independent listeners:
+//   1. Root document  — session state (status, listVersion, match, batch advance)
+//   2. Players subcollection — live player roster (lobby list, done-check count)
+function listenSession() {
+  S.unsubscribeFns.forEach(fn => fn());
+  S.unsubscribeFns = [];
+
+  // ── Listener 1: Root session document ──────────────────────────────────────
+  const rootUnsub = onSnapshot(sessionRef(S.sessionCode), async snap => {
+    if (!snap.exists()) return;
+    const data = snap.data();
+
+    // Return all devices to lobby on soft reset
+    if (data.status === "lobby" && S.swiping) {
+      S.swiping         = false;
+      S.restaurants     = [];
+      S.batches         = [];
+      S.listVersion     = 0;
+      S.batchGeneration = 0;
+      showScreen("screen-lobby");
+      const errMsg = S.isHost
+        ? "⚠️ Restaurant load failed — tap Start Matching to try again"
+        : "⚠️ Restaurant load failed — waiting for host to restart";
+      showLobbyError(errMsg);
+      return;
+    }
+
+    // Non-host: detect new restaurant list via listVersion increment
+    const remoteVersion = data.listVersion || 0;
+    if (!S.isHost && remoteVersion > (S.listVersion || 0) && data.restaurantList?.length) {
+      S.listVersion    = remoteVersion;
+      S.swiping        = true;
+      S.radius         = data.radius         || S.radius;
+      S.milesApart     = data.milesApart     ?? 0;
+      S.matchThreshold = data.matchThreshold || S.matchThreshold;
+      S.restaurants    = data.restaurantList;
+      S.batches        = makeBatches(S.restaurants);
+      S.batchGeneration = data.batchGeneration || 0;
+      showLoadingOverlay(false);
+      loadBatch(data.currentBatch || 0);
+      showScreen("screen-swipe");
+      if (remoteVersion > 1) showRadiusNotice(S.previousRadius || data.radius - 5, data.radius);
+      return;
+    }
+
+    // Match: fire on all devices
+    if (data.status === "matched" && data.matchedIndex != null) {
+      await showMatch(S.restaurants[data.matchedIndex], data.matchedByNames || []);
+      return;
+    }
+
+    // Done-check: only the host runs checkForMatch to avoid race conditions.
+    // batchGeneration guard ensures we only act on the current batch's donePlayerIds.
+    const playerCount = Object.keys(S.players).length;
+    const allDone = (data.donePlayerIds?.length || 0) >= playerCount
+                    && playerCount >= 2
+                    && data.batchGeneration === S.batchGeneration;
+
+    if (S.waitingForPartner && allDone && S.isHost) {
+      S.waitingForPartner = false;
+      await checkForMatch(data);
+    }
+
+    // Non-host batch advance (same restaurant list, next page of 5).
+    // Uses data.currentBatch !== S.currentBatch rather than a delta comparison
+    // so it fires correctly regardless of snapshot ordering. The listVersion
+    // equality check ensures this only runs when the restaurant list hasn't
+    // changed (radius expansion is handled by the remoteVersion branch above).
+    const samelist       = (data.listVersion || 0) === (S.listVersion || 0);
+    const batchChanged   = data.currentBatch !== S.currentBatch;
+    const batchAdvanced  = batchChanged && samelist && data.status === "swiping";
+    console.log(`[listener] isHost=${S.isHost} batchChanged=${batchChanged} samelist=${samelist} ` +
+      `data.batch=${data.currentBatch} S.batch=${S.currentBatch} listV=${data.listVersion}/${S.listVersion}`);
+    if (!S.isHost && batchAdvanced) {
+      console.log(`[listener] Non-host batch advance → loadBatch(${data.currentBatch})`);
+      S.batchGeneration   = data.batchGeneration || 0;
+      S.waitingForPartner = false;
+      loadBatch(data.currentBatch);
+      showScreen("screen-swipe");
+    }
+  });
+
+  // ── Listener 2: Players subcollection ──────────────────────────────────────
+  // Keeps S.players in sync for both lobby rendering and done-count checks.
+  const playersUnsub = onSnapshot(playersCol(S.sessionCode), snap => {
+    const activeIds = new Set();
+    snap.forEach(docSnap => {
+      S.players[docSnap.id] = { id: docSnap.id, ...docSnap.data() };
+      activeIds.add(docSnap.id);
+    });
+    // Remove departed players
+    Object.keys(S.players).forEach(pid => { if (!activeIds.has(pid)) delete S.players[pid]; });
+
+    // Re-render lobby if currently visible
+    if (document.getElementById("screen-lobby")?.classList.contains("active")) {
+      renderLobbyPlayerList();
+    }
+  });
+
+  S.unsubscribeFns = [rootUnsub, playersUnsub];
+}
+
+// ── CHECK FOR MATCH ───────────────────────────────────────────────────────────
+async function checkForMatch() {
+  // Fresh subcollection read ensures we have the latest likes regardless of
+  // listener timing — prevents stale data from causing a missed or false match.
+  const playersSnap = await getDocs(playersCol(S.sessionCode));
+  const players = [];
+  playersSnap.forEach(d => players.push({ id: d.id, ...d.data() }));
+
+  const batchStart = S.currentBatch * 5;
+  const batchEnd   = Math.min(batchStart + 5, S.restaurants.length);
+
+  console.log(`[match] batch ${S.currentBatch} | threshold ${S.matchThreshold} | players: ${players.map(p=>p.name).join(", ")}`);
+
+  for (let i = batchStart; i < batchEnd; i++) {
+    const likers = players.filter(p => (p.likes || []).includes(i));
+    console.log(`[match] index ${i} (${S.restaurants[i]?.name}) → ${likers.length} like(s)`);
+    if (likers.length >= S.matchThreshold) {
+      console.log(`[match] ✓ Match at index ${i} — liked by: ${likers.map(p=>p.name).join(", ")}`);
+      await writeMatch(i, likers.map(p => p.name));
+      return;
+    }
+  }
+
+  console.log("[match] No match this batch — advancing");
+
+  const nextBatch = S.currentBatch + 1;
+  if (nextBatch * 5 >= S.restaurants.length) {
+    // All restaurants exhausted — expand radius by 5 miles
+    const oldRadius = S.radius;
+    const newRadius = S.radius + 5;
+    S.previousRadius = oldRadius;
+    S.radius = newRadius;
+
+    const spread        = maxPairwiseMiles(S.players);
+    const effectiveRadius = parseFloat((spread / 2 + newRadius).toFixed(2));
+
+    showLoadingOverlay(true, `Expanding search to ${newRadius} mi…`);
+    const fresh = await fetchRestaurants(S.searchLat, S.searchLng, effectiveRadius, S.cuisine, S.price);
+    showLoadingOverlay(false);
+
+    if (fresh === null) { await resetSessionToLobby(); return; }
+    if (!fresh.length) {
+      showToast(`⚠️ No restaurants found at ${newRadius} mi — try a different cuisine`, 5000);
+      return;
+    }
+
+    S.restaurants = fresh;
+    S.batches     = makeBatches(S.restaurants);
+    showRadiusNotice(oldRadius, newRadius);
+    await advanceBatch(0, newRadius, S.restaurants);
+    // Host loads batch 0 of new list directly — listener handles non-hosts
+    // via the listVersion increment detected in the remoteVersion branch.
+    loadBatch(0);
+    showScreen("screen-swipe");
+  } else {
+    await advanceBatch(nextBatch, null, null);
+    // Host loads the next batch directly after advancing — the listener's
+    // !S.isHost guard intentionally blocks this path for non-hosts, so the
+    // host must advance explicitly here. Non-hosts are handled by the listener.
+    loadBatch(nextBatch);
+    showScreen("screen-swipe");
+  }
+}
+
+// ── HELPERS ───────────────────────────────────────────────────────────────────
+function makeBatches(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += 5) out.push(arr.slice(i, i + 5));
+  return out;
+}
+
+// Formats an array of names into natural language.
+// []                           → ""
+// ["Alex"]                     → "Alex"
+// ["Alex","Jo"]                → "Alex & Jo"
+// ["Alex","Jo","Sam"]          → "Alex, Jo & Sam"
+// ["Alex","Jo","Sam","Ray"...] → "Alex, Jo, Sam & 1 other"
+function formatLikedBy(names) {
+  if (!names || !names.length) return "";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} & ${names[1]}`;
+  const shown = names.slice(0, 3);
+  const rest  = names.length - 3;
+  const base  = shown.slice(0, -1).join(", ") + " & " + shown[shown.length - 1];
+  return rest > 0 ? `${base} & ${rest} other${rest > 1 ? "s" : ""}` : base;
+}
+
+// Persistent lobby error banner — stays visible until startMatching() clears it.
+// More reliable than a toast for communicating why players returned mid-session.
+function showLobbyError(msg) {
+  const el = document.getElementById("lobby-error-banner");
+  if (!el) return;
+  el.textContent = msg;
+  el.style.display = "flex";
+}
+function clearLobbyError() {
+  const el = document.getElementById("lobby-error-banner");
+  if (el) el.style.display = "none";
+}
+
+function cardDistance(r) {
+  if (r.lat != null && r.lng != null && S.userLat != null && S.userLng != null) {
+    const d = milesApart(S.userLat, S.userLng, r.lat, r.lng);
+    return d < 0.1 ? "Nearby" : `${d.toFixed(1)} mi`;
+  }
+  return r.distance;
+}
+
+// ── SCREEN ─────────────────────────────────────────────────────────────────────
+function showScreen(id) {
+  document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
+  document.getElementById(id).classList.add("active");
+}
+window.showScreen = showScreen;
+
+
+// ── SETUP ──────────────────────────────────────────────────────────────────────
+window.setLocMode = (screen, mode) => {
+  document.getElementById(`${screen}-location-mode`).value = mode;
+  document.getElementById(`${screen}-gps-chip`).classList.toggle("selected", mode === "gps");
+  document.getElementById(`${screen}-manual-chip`).classList.toggle("selected", mode === "manual");
+  const inputId = screen === "setup" ? "manual-location-input" : "join-manual-location-input";
+  document.getElementById(inputId).style.display = mode === "manual" ? "block" : "none";
+};
+
+window.selectRadius = (el, val) => {
+  document.querySelectorAll(".radius-chip").forEach(c => c.classList.remove("selected"));
+  el.classList.add("selected");
+  S.radius = val;
+};
+
+window.createSession = async () => {
+  const name = document.getElementById("setup-name").value.trim() || "Host";
+  S.userName    = name;
+  S.isHost      = true;
+  S.sessionCode = String(Math.floor(1000 + Math.random() * 9000));
+  S.cuisine     = document.getElementById("setup-cuisine").value;
+  S.price       = parseInt(document.getElementById("setup-price").value, 10) || 0;
+
+  // Resolve auth BEFORE getting location so S.playerId is the stable Firebase
+  // UID by the time createSessionDoc writes hostPlayerId to Firestore.
+  // This prevents the race condition where hostPlayerId = tempUUID but all
+  // subsequent writes carry request.auth.uid = firebaseUID.
+  showLoadingOverlay(true, "Connecting…");
+  const authUser = await waitForAuth();
+  if (authUser) {
+    S.playerId = authUser.uid;
+    PLAYER_ID  = authUser.uid;
+    sessionStorage.setItem("gm_pid", authUser.uid);
+  }
+
+  showLoadingOverlay(true, "Getting your location…");
+  const loc = await getLocation(document.getElementById("setup-location-mode").value, "setup");
+  showLoadingOverlay(false);
+
+  if (!loc) {
+    if (document.getElementById("setup-location-mode").value === "gps") setLocMode("setup", "manual");
+    return;
+  }
+  S.userLat = loc.lat;
+  S.userLng = loc.lng;
+
+  try {
+    await createSessionDoc(S.sessionCode);
+    await createPlayerDoc(S.sessionCode, S.playerId, S.userName, S.userLat, S.userLng);
+    populateLobbyUI(true);
+    listenSession();
+    showScreen("screen-lobby");
+  } catch(e) {
+    const detail = e?.code || e?.message || "unknown error";
+    showToast(`❌ Firebase error: ${detail}`, 7000);
+    console.error("[createSession] full error:", e);
+  }
+};
+
+// ── START MATCHING (host only) ────────────────────────────────────────────────
+window.startMatching = async () => {
+  if (S.swiping) return; // guard against double-tap
+
+  const allPlayers = Object.values(S.players);
+  if (allPlayers.length < 2) { showToast("Need at least 2 members to start"); return; }
+
+  clearLobbyError(); // dismiss any previous failure banner before retrying
+  S.swiping = true;
+  document.getElementById("btn-start-matching").disabled = true;
+  document.getElementById("btn-start-matching").textContent = "Loading…";
+
+  // Calculate centroid from all members' locations.
+  // Guard: if no members have valid coordinates, centroid() would produce NaN.
+  const coords = allPlayers.filter(p => p.lat != null && p.lng != null)
+                            .map(p => ({ lat: p.lat, lng: p.lng }));
+  if (coords.length === 0) {
+    S.swiping = false;
+    document.getElementById("btn-start-matching").disabled = false;
+    document.getElementById("btn-start-matching").textContent = `▶ Start Matching (${allPlayers.length} members)`;
+    showLobbyError("⚠️ No location data — ask all members to leave and rejoin with a valid location");
+    return;
+  }
+  const center = centroid(coords);
+  S.searchLat = center.lat;
+  S.searchLng = center.lng;
+  // Always use spread-aware radius: (max player spread ÷ 2) + selected radius.
+  // When co-located spread→0, formula reduces to selected radius exactly.
+  let effectiveRadius = S.radius;
+  if (allPlayers.length >= 2) {
+    const spread    = maxPairwiseMiles(S.players);
+    S.milesApart    = parseFloat(spread.toFixed(1));
+    effectiveRadius = parseFloat((spread / 2 + S.radius).toFixed(2));
+  }
+  console.log(`[startMatching] centroid lat=${S.searchLat.toFixed(4)} lng=${S.searchLng.toFixed(4)} radius=${S.radius}mi spread=${S.milesApart}mi effectiveRadius=${effectiveRadius}mi`);
+
+  // Majority threshold: unanimous for 2 players, majority for 3+
+  const playerCount   = allPlayers.length;
+  S.matchThreshold    = playerCount <= 2 ? 2 : Math.floor(playerCount / 2) + 1;
+
+  const fetchMsg = S.milesApart > 0.5
+    ? `Finding restaurants near your midpoint (${S.milesApart} mi apart)…`
+    : "Finding restaurants near you…";
+
+  showLoadingOverlay(true, fetchMsg);
+  const raw = await fetchRestaurants(S.searchLat, S.searchLng, effectiveRadius, S.cuisine, S.price);
+  showLoadingOverlay(false);
+
+  if (raw === null) {
+    S.swiping = false;
+    const btn = document.getElementById("btn-start-matching");
+    btn.disabled = false;
+    btn.textContent = `▶ Start Matching (${allPlayers.length} members)`;
+    // Show the real error from fetchRestaurants rather than a generic message
+    const detail = _lastFetchError ? ` (${_lastFetchError})` : "";
+    showLobbyError(`⚠️ Restaurant search failed${detail} — tap Start Matching to try again`);
+    return;
+  }
+  if (!raw.length) {
+    S.swiping = false;
+    const btn = document.getElementById("btn-start-matching");
+    btn.disabled = false;
+    btn.textContent = `▶ Start Matching (${allPlayers.length} members)`;
+    showLobbyError("⚠️ No restaurants found — try a larger radius or different cuisine");
+    return;
+  }
+
+  S.restaurants = raw;
+  S.batches     = makeBatches(S.restaurants);
+  S.listVersion = 1;
+
+  // Reset all player docs and publish the restaurant list.
+  // Every Firestore write is wrapped with withTimeout(8000) so the overlay
+  // always closes — even if the SDK silently queues a write or a security
+  // rule check hangs without rejecting.
+  showLoadingOverlay(true, "Syncing with your group…");
+  try {
+    // Reset all player docs so likes are fresh for this session.
+    // Each reset is individually timeout-guarded so one slow doc can't block all.
+    const resetPromises = Object.keys(S.players).map(pid =>
+      withTimeout(
+        updateDoc(playerRef(S.sessionCode, pid), { likes: [], batch: 0, done: false }),
+        8000, `reset player ${pid.slice(0,8)}`
+      )
+    );
+    await Promise.all(resetPromises);
+
+    // Publish restaurant list — non-hosts detect listVersion increment in listener
+    await withTimeout(
+      updateDoc(sessionRef(S.sessionCode), {
+        status:          "swiping",
+        searchLat:       S.searchLat,
+        searchLng:       S.searchLng,
+        milesApart:      S.milesApart,
+        restaurantList:  S.restaurants,
+        listVersion:     1,
+        matchThreshold:  S.matchThreshold,
+        currentBatch:    0,
+        batchGeneration: 0,
+        donePlayerIds:   [],
+      }),
+      10000, "publish session"
+    );
+    showLoadingOverlay(false);
+    loadBatch(0);
+    showScreen("screen-swipe");
+  } catch(e) {
+    showLoadingOverlay(false);
+    S.swiping = false;
+    const btn = document.getElementById("btn-start-matching");
+    btn.disabled    = false;
+    btn.textContent = `▶ Start Matching (${allPlayers.length} members)`;
+    // Distinguish timeout, permission, and general errors for actionable messages
+    let msg;
+    if (e.message && e.message.startsWith("Timed out")) {
+      msg = "⚠️ Sync timed out — check your connection and tap Start Matching to try again";
+    } else if (e.code === "permission-denied") {
+      msg = "⚠️ Permission denied — ensure Firebase Anonymous Auth is enabled and security rules are deployed";
+    } else {
+      msg = `⚠️ Sync failed (${e.code || e.message}) — tap Start Matching to try again`;
+    }
+    showLobbyError(msg);
+    console.error("[startMatching] sync failed:", e.code, e.message, e);
+  }
+};
+
+// ── JOIN SESSION ───────────────────────────────────────────────────────────────
+window.joinSession = async () => {
+  const name = document.getElementById("join-name").value.trim() || "Guest";
+  const code = document.getElementById("join-code").value.trim();
+  if (!code) { showToast("Enter a session code first"); return; }
+
+  S.userName    = name;
+  S.isHost      = false;
+  S.sessionCode = code;
+
+  // Resolve auth before any Firestore writes — same reason as createSession.
+  showLoadingOverlay(true, "Connecting…");
+  const authUser = await waitForAuth();
+  if (authUser) {
+    S.playerId = authUser.uid;
+    PLAYER_ID  = authUser.uid;
+    sessionStorage.setItem("gm_pid", authUser.uid);
+  }
+
+  const mode = document.getElementById("join-location-mode").value;
+  showLoadingOverlay(true, mode === "gps" ? "Getting your location…" : "Looking up location…");
+  const loc = await getLocation(mode, "join");
+  showLoadingOverlay(false);
+
+  if (!loc) {
+    if (mode === "gps") setLocMode("join", "manual");
+    return;
+  }
+  S.userLat = loc.lat;
+  S.userLng = loc.lng;
+
+  try {
+    const data = await joinSessionDoc(code);
+    if (!data) return;
+
+    S.radius      = data.radius      || 1;
+    S.cuisine     = data.cuisine     || "";
+    S.price       = data.price       || 0;
+
+    await createPlayerDoc(code, S.playerId, S.userName, S.userLat, S.userLng);
+    populateLobbyUI(false);
+    listenSession();
+    showScreen("screen-lobby");
+  } catch(e) {
+    const detail = e?.code || e?.message || "unknown error";
+    showToast(`❌ Firebase error: ${detail}`, 7000);
+    console.error("[joinSession] full error:", e);
+  }
+};
+
+// ── LOBBY ──────────────────────────────────────────────────────────────────────
+function populateLobbyUI(isHost) {
+  document.getElementById("lobby-code").textContent    = S.sessionCode;
+  document.getElementById("lobby-code").onclick        = copyCode;
+  document.getElementById("lobby-cuisine-pill").textContent =
+    S.cuisine ? `🍽 ${S.cuisine.charAt(0).toUpperCase() + S.cuisine.slice(1)}` : "🍽 Any cuisine";
+
+  const radiusPill = document.getElementById("lobby-radius-pill");
+  if (isHost) {
+    radiusPill.textContent    = `📏 ${S.radius} mi`;
+    radiusPill.style.display  = "inline-flex";
+  } else {
+    radiusPill.style.display  = "none";
+  }
+
+  document.getElementById("host-controls").style.display  = isHost ? "block" : "none";
+  document.getElementById("guest-controls").style.display = isHost ? "none"  : "block";
+  document.getElementById("lobby-title").textContent = "Your Lobby";
+  document.getElementById("lobby-sub").textContent   = isHost
+    ? "Waiting for group members to join…"
+    : "Waiting for host to start…";
+}
+
+function renderLobbyPlayerList() {
+  const players = Object.values(S.players);
+  const el = document.getElementById("lobby-player-list");
+  if (!el) return;
+
+  el.innerHTML = players.map(p => `
+    <div class="lobby-player-item">
+      <div class="lobby-player-avatar">${p.name.charAt(0).toUpperCase()}</div>
+      <span class="lobby-player-name">${p.name}${p.id === S.playerId ? " <span class='lobby-you-tag'>You</span>" : ""}</span>
+      <span class="lobby-player-check">✓</span>
+    </div>
+  `).join("");
+
+  const countEl = document.getElementById("lobby-player-count");
+  if (countEl) countEl.textContent = `${players.length} / ${S.maxPlayers}`;
+
+  const startBtn = document.getElementById("btn-start-matching");
+  if (startBtn && !S.swiping) {
+    const canStart = players.length >= 2;
+    startBtn.disabled = !canStart;
+    startBtn.textContent = canStart
+      ? `▶ Start Matching (${players.length} member${players.length !== 1 ? "s" : ""})`
+      : "Waiting for members…";
+  }
+}
+
+window.leaveLobby = () => {
+  const guestCount = Object.keys(S.players).filter(pid => pid !== S.playerId).length;
+  if (S.isHost && guestCount > 0) {
+    if (!confirm(`Leaving will end the session for all ${guestCount + 1} members. Go back?`)) return;
+  }
+  S.unsubscribeFns.forEach(fn => fn());
+  S.unsubscribeFns = [];
+  // Restore setup form values so the host doesn't lose their choices
+  if (S.isHost) {
+    restoreSetupForm();
+    showScreen("screen-setup");
+  } else {
+    resetApp();
+  }
+};
+
+// Restores the setup form fields to whatever the host had selected before
+// entering the lobby, so they don't have to re-enter everything if they go back.
+function restoreSetupForm() {
+  if (S.userName)  document.getElementById("setup-name").value    = S.userName;
+  if (S.cuisine)   document.getElementById("setup-cuisine").value = S.cuisine;
+  if (S.price)     document.getElementById("setup-price").value   = String(S.price);
+  // Restore radius chip
+  document.querySelectorAll(".radius-chip").forEach(chip => {
+    const val = parseFloat(chip.textContent) || (chip.textContent.includes("½") ? 0.5 : 0);
+    chip.classList.toggle("selected", val === S.radius);
+  });
+  // Reset S for a fresh session but keep user preferences
+  const savedName    = S.userName;
+  const savedRadius  = S.radius;
+  const savedCuisine = S.cuisine;
+  const savedPrice   = S.price;
+  const savedLat     = S.userLat;
+  const savedLng     = S.userLng;
+  S.unsubscribeFns.forEach(fn => fn());
+  S = {
+    sessionCode: null, playerId: PLAYER_ID, isHost: false,
+    userName: savedName,
+    radius: savedRadius, cuisine: savedCuisine, price: savedPrice,
+    userLat: savedLat, userLng: savedLng,
+    searchLat: null, searchLng: null,
+    milesApart: 0, matchThreshold: 2, maxPlayers: 8,
+    players: {},
+    restaurants: [], batches: [],
+    currentBatch: 0, currentCardIndex: 0,
+    myLikes: [], batchDecisions: [],
+    totalLiked: 0, totalPassed: 0, batchLiked: 0, batchPassed: 0,
+    isDragging: false, dragStartX: 0, dragCurrentX: 0,
+    unsubscribeFns: [], waitingForPartner: false, swiping: false,
+    listVersion: 0, previousRadius: null,
+    batchGeneration: 0, matchedByNames: [], matchedRestaurant: null,
+  };
+}
+
+function copyCode() {
+  navigator.clipboard.writeText(S.sessionCode).catch(() => {});
+  showToast("📋 Code copied!");
+}
+
+// ── LOAD BATCH ─────────────────────────────────────────────────────────────────
+function loadBatch(batchIdx) {
+  S.currentBatch      = batchIdx;
+  S.currentCardIndex  = 0;
+  S.batchDecisions    = [];
+  S.waitingForPartner = false;
+  S.batchLiked        = 0;   // reset per-batch tally
+  S.batchPassed       = 0;
+
+  const batch = S.batches[batchIdx] || [];
+  document.getElementById("batch-num").textContent = batchIdx + 1;
+  document.getElementById("swipe-code-display").textContent = S.sessionCode;
+  updateProgress();
+
+  const dotsEl = document.getElementById("batch-dots");
+  dotsEl.innerHTML = batch.map((_, i) =>
+    `<div class="batch-dot ${i === 0 ? "current" : ""}" id="dot-${i}"></div>`
+  ).join("");
+
+  const stack = document.getElementById("card-stack");
+  stack.innerHTML = "";
+  [...batch].reverse().forEach((r, ri) => {
+    stack.appendChild(buildCard(r, batch.length - 1 - ri, batch.length));
+  });
+  setupDrag();
+}
+
+function buildCard(r, idx) {
+  const card = document.createElement("div");
+  card.className = "restaurant-card" + (idx !== 0 ? " behind" : "");
+  card.id        = `card-${idx}`;
+  card.dataset.idx = idx;
+
+  const websiteAttr = r.website ? `data-website="${r.website}"` : "";
+
+  const imgHtml = r.image
+    ? `<div class="card-img-wrap" style="position:relative;height:200px;overflow:hidden" ${websiteAttr}>
+        <div class="card-img-skeleton" style="position:absolute;inset:0"></div>
+        <img class="card-image" src="${r.image}" alt="${r.name}"
+          onload="this.classList.add('loaded');this.previousElementSibling.style.display='none'"
+          onerror="this.parentNode.outerHTML='<div class=\\'card-emoji-bg\\'>${r.emoji}</div>'">
+       </div>`
+    : `<div class="card-emoji-bg" ${websiteAttr}>${r.emoji}</div>`;
+
+  // Per-player distance overlay — shows each group member's distance to this
+  // restaurant. Relevant for both meetUp (travel time) and orderIn (delivery time).
+  // Only rendered when there are 2+ players with known coordinates.
+  const playerDistancePills = (() => {
+    if (r.lat == null || r.lng == null) return "";
+    const players = Object.values(S.players).filter(p => p.lat != null && p.lng != null);
+    if (players.length < 2) return "";
+    const pills = players.map(p => {
+      const d = milesApart(p.lat, p.lng, r.lat, r.lng);
+      const label = d < 0.1 ? "Nearby" : `${d.toFixed(1)} mi`;
+      const initial = (p.name || "?").charAt(0).toUpperCase();
+      return `<div class="card-player-dist-pill"><span class="card-player-initial">${initial}</span>${label}</div>`;
+    }).join("");
+    return `<div class="card-player-distances">${pills}</div>`;
+  })();
+
+  card.innerHTML = `
+    <div class="swipe-overlay overlay-like" id="overlay-like-${idx}">♥ LIKE</div>
+    <div class="swipe-overlay overlay-nope" id="overlay-nope-${idx}">✕ NOPE</div>
+    ${imgHtml}
+    <div class="card-body">
+      <div class="card-cuisine">${r.cuisine}</div>
+      <div class="card-name">${r.name}</div>
+      <div class="card-meta">
+        <div class="card-rating"><span class="star">★</span> ${r.rating}</div>
+        <div class="card-distance">${cardDistance(r)}</div>
+        <div class="card-price">${r.price}</div>
+      </div>
+      ${r.address ? `<div class="card-address">${r.address}</div>` : ""}
+      ${playerDistancePills}
+    </div>`;
+  return card;
+}
+
+function updateProgress() {
+  const total = S.batches.length * 5;
+  const done  = S.currentBatch * 5 + S.currentCardIndex;
+  document.getElementById("progress-fill").style.width = (done / total * 100) + "%";
+}
+
+// ── DRAG ───────────────────────────────────────────────────────────────────────
+function setupDrag() {
+  const old   = document.getElementById("card-stack");
+  const fresh = old.cloneNode(true);
+  old.parentNode.replaceChild(fresh, old);
+  const s = document.getElementById("card-stack");
+  s.addEventListener("mousedown",  onDragStart);
+  s.addEventListener("touchstart", onDragStart, { passive: true });
+  window.addEventListener("mousemove",  onDragMove);
+  // passive:false is required so onDragMove can call preventDefault() and
+  // stop the browser scrolling the page while a card swipe is in progress.
+  window.addEventListener("touchmove",  onDragMove, { passive: false });
+  window.addEventListener("mouseup",    onDragEnd);
+  window.addEventListener("touchend",   onDragEnd);
+}
+
+function getTopCard() {
+  if (S.currentCardIndex >= (S.batches[S.currentBatch]?.length || 0)) return null;
+  return document.getElementById(`card-${S.currentCardIndex}`);
+}
+
+function onDragStart(e) {
+  const card = getTopCard(); if (!card) return;
+  S.isDragging = true;
+  S.dragStartX = S.dragCurrentX = e.touches ? e.touches[0].clientX : e.clientX;
+  card.style.transition = "none";
+}
+
+function onDragMove(e) {
+  if (!S.isDragging) return;
+  // Prevent the browser scrolling the page while a card swipe is active.
+  // Only safe to call because touchmove is registered with passive:false.
+  if (e.cancelable) e.preventDefault();
+  const card = getTopCard(); if (!card) return;
+  S.dragCurrentX = e.touches ? e.touches[0].clientX : e.clientX;
+  const dx = S.dragCurrentX - S.dragStartX;
+  card.style.transform = `translateX(${dx}px) rotate(${dx * 0.07}deg)`;
+  const idx = S.currentCardIndex, t = 60;
+  document.getElementById(`overlay-like-${idx}`).style.opacity = dx > t  ? Math.min((dx-t)/60,1) : 0;
+  document.getElementById(`overlay-nope-${idx}`).style.opacity = dx < -t ? Math.min((-dx-t)/60,1) : 0;
+}
+
+function onDragEnd(e) {
+  if (!S.isDragging) return;
+  S.isDragging = false;
+  const card = getTopCard(); if (!card) return;
+  const dx = S.dragCurrentX - S.dragStartX;
+  card.style.transition = "";
+
+  if (Math.abs(dx) < 8) {
+    const target  = e.changedTouches ? e.changedTouches[0] : e;
+    const el      = document.elementFromPoint(target.clientX, target.clientY);
+    const imgWrap = el?.closest("[data-website]");
+    if (imgWrap?.dataset?.website) window.open(imgWrap.dataset.website, "_blank");
+    card.style.transform = "";
+    const idx = S.currentCardIndex;
+    document.getElementById(`overlay-like-${idx}`).style.opacity = 0;
+    document.getElementById(`overlay-nope-${idx}`).style.opacity = 0;
+    return;
+  }
+
+  if (dx > 80)       swipe("right");
+  else if (dx < -80) swipe("left");
+  else {
+    card.style.transform = "";
+    const idx = S.currentCardIndex;
+    document.getElementById(`overlay-like-${idx}`).style.opacity = 0;
+    document.getElementById(`overlay-nope-${idx}`).style.opacity = 0;
+  }
+}
+
+// ── SWIPE ──────────────────────────────────────────────────────────────────────
+window.swipe = function(direction) {
+  const card = getTopCard(); if (!card) return;
+  const idx       = S.currentCardIndex;
+  const isLike    = direction === "right";
+  const globalIdx = S.currentBatch * 5 + idx;
+
+  S.batchDecisions.push(isLike ? "like" : "dislike");
+  if (isLike) { S.myLikes.push(globalIdx); S.totalLiked++; S.batchLiked++; }
+  else { S.totalPassed++; S.batchPassed++; }
+
+  card.style.transition = "transform 0.35s ease, opacity 0.35s ease";
+  card.classList.add(isLike ? "swiping-right" : "swiping-left");
+
+  const dot = document.getElementById(`dot-${idx}`);
+  if (dot) { dot.classList.remove("current"); dot.classList.add(isLike ? "liked" : "disliked"); }
+
+  S.currentCardIndex++;
+  updateProgress();
+
+  setTimeout(() => {
+    const next = getTopCard();
+    if (next) {
+      next.classList.remove("behind");
+      document.getElementById(`dot-${S.currentCardIndex}`)?.classList.add("current");
+    }
+  }, 150);
+
+  if (S.currentCardIndex >= (S.batches[S.currentBatch]?.length || 0)) setTimeout(batchComplete, 400);
+};
+
+async function batchComplete() {
+  const playerCount = Object.keys(S.players).length;
+  document.getElementById("tally-liked").textContent    = S.batchLiked;
+  document.getElementById("tally-disliked").textContent = S.batchPassed;
+  document.getElementById("waiting-sub").textContent    = playerCount > 2
+    ? `Waiting for ${playerCount - 1} others to finish…`
+    : "Waiting for results…";
+
+  S.waitingForPartner = true;
+  showScreen("screen-waiting");
+  try { await pushMyLikes(); } catch(e) { console.error(e); }
+}
+
+// ── CONFETTI ──────────────────────────────────────────────────────────────────
+// One-shot particle burst in the app's accent palette. Plays on match, cleans
+// up automatically. Respects prefers-reduced-motion.
+function fireConfetti() {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const canvas = document.getElementById('confetti-canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+  canvas.style.display = 'block';
+  const COLORS = ['#ff6b35','#ffd166','#06d6a0','#f5f0e8','#ef233c'];
+  const particles = Array.from({ length: 90 }, () => {
+    const isCircle = Math.random() < 0.25;
+    return {
+      x: Math.random() * canvas.width,
+      y: -12 - Math.random() * 80,
+      w: isCircle ? 0 : 5 + Math.random() * 6,
+      h: isCircle ? 0 : 3 + Math.random() * 3,
+      r: isCircle ? 2 + Math.random() * 3 : 0,
+      isCircle,
+      rot: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() - 0.5) * 0.15,
+      vx: (Math.random() - 0.5) * 2.5,
+      vy: 2.2 + Math.random() * 3,
+      color: COLORS[Math.floor(Math.random() * COLORS.length)],
+      alpha: 1,
+    };
+  });
+  const FADE_START = canvas.height * 0.6;
+  let frameId;
+  function draw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    let active = 0;
+    particles.forEach(p => {
+      if (p.alpha <= 0) return;
+      active++;
+      p.x += p.vx; p.y += p.vy; p.rot += p.rotSpeed;
+      if (p.y > FADE_START) p.alpha = Math.max(0, p.alpha - 0.03);
+      ctx.save();
+      ctx.globalAlpha = p.alpha;
+      ctx.fillStyle   = p.color;
+      if (p.isCircle) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rot);
+        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+      }
+      ctx.restore();
+    });
+    if (active > 0) { frameId = requestAnimationFrame(draw); }
+    else { canvas.style.display = 'none'; ctx.clearRect(0, 0, canvas.width, canvas.height); }
+  }
+  if (frameId) cancelAnimationFrame(frameId);
+  draw();
+}
+
+// ── FAVICON HELPER ────────────────────────────────────────────────────────────
+// Returns an <img> that loads the restaurant's favicon via Google's public
+// favicon CDN. Falls back to 🌐 on error or malformed URL.
+function faviconImg(websiteUrl) {
+  try {
+    const hostname = new URL(websiteUrl).hostname;
+    const src = `https://www.google.com/s2/favicons?domain=${hostname}&sz=32`;
+    return `<span class="favicon-wrap">
+              <img class="favicon-img" src="${src}"
+                onload="this.classList.add('loaded');this.nextElementSibling.style.display='none'"
+                onerror="this.style.display='none';this.nextElementSibling.style.display='inline'">
+              <span class="favicon-fallback">🌐</span>
+            </span>`;
+  } catch { return `<span class="favicon-fallback">🌐</span>`; }
+}
+
+// ── SHARE MATCH ───────────────────────────────────────────────────────────────
+// Tries three share paths in order of richness:
+//   1. navigator.share({ files }) — branded canvas card via OS share sheet
+//   2. navigator.share({ url, text }) — text + Google Maps link share sheet
+//   3. navigator.clipboard — silent clipboard copy with toast confirmation
+window.shareMatch = async () => {
+  const r = S.matchedRestaurant;
+  if (!r) return;
+
+  const mapsUrl   = `https://maps.google.com/?q=${encodeURIComponent((r.name + " " + (r.address || "")).trim())}`;
+  const shareText = `GrubMatch found our spot 🍽\n${r.name} · ${r.cuisine} · ${r.rating}★\n${r.address || ""}`.trim();
+
+  // Path 1 — canvas image file share (iOS Safari 15+, Android Chrome)
+  if (typeof navigator.canShare === "function") {
+    try {
+      const blob = await buildShareCard(r);
+      const file = new File([blob], "grubmatch-match.png", { type: "image/png" });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: `GrubMatch: ${r.name}`, text: shareText, url: mapsUrl });
+        return;
+      }
+    } catch (e) {
+      if (e.name === "AbortError") return; // user cancelled — stop silently
+      console.warn("[share] image share failed, falling back to text:", e.message);
+    }
+  }
+
+  // Path 2 — text + Maps link (unfurls as a map preview in iMessage / WhatsApp)
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: `GrubMatch: ${r.name}`, text: shareText, url: mapsUrl });
+      return;
+    } catch (e) {
+      if (e.name === "AbortError") return;
+      console.warn("[share] text share failed, falling back to clipboard:", e.message);
+    }
+  }
+
+  // Path 3 — clipboard copy
+  try {
+    await navigator.clipboard.writeText(`${shareText}\n${mapsUrl}`);
+    showToast("📋 Copied to clipboard!");
+  } catch {
+    showToast("⚠️ Couldn't share — try screenshotting the match card!");
+  }
+};
+
+// Renders a branded 600×315 match card onto an offscreen canvas and returns
+// a PNG Blob. Uses system fonts so no async font loading is required.
+function buildShareCard(r) {
+  return new Promise(resolve => {
+    const W = 600, H = 315;
+    const canvas = document.createElement("canvas");
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext("2d");
+
+    // Background
+    ctx.fillStyle = "#0f0e0c";
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle orange top-left glow
+    const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 280);
+    glow.addColorStop(0, "rgba(255,107,53,0.18)");
+    glow.addColorStop(1, "rgba(255,107,53,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, H);
+
+    // Left accent bar
+    ctx.fillStyle = "#ff6b35";
+    ctx.fillRect(0, 0, 5, H);
+
+    // "IT'S A MATCH" pill
+    _rrect(ctx, 24, 18, 136, 26, 13);
+    ctx.fillStyle = "rgba(255,209,102,0.14)";
+    ctx.fill();
+    ctx.fillStyle = "#ffd166";
+    ctx.font = `700 11px system-ui,-apple-system,sans-serif`;
+    ctx.fillText("IT'S A MATCH", 38, 35);
+
+    // Restaurant name — auto-sized, soft word-wrap to two lines max
+    ctx.fillStyle = "#f5f0e8";
+    const name   = r.name || "";
+    const namePx = name.length > 22 ? 30 : name.length > 14 ? 36 : 42;
+    ctx.font = `800 ${namePx}px system-ui,-apple-system,sans-serif`;
+    const maxW  = W - 56;
+    const words = name.split(" ");
+    let line1 = "", line2 = "", buf = "", wrapped = false;
+    for (const w of words) {
+      const test = buf ? buf + " " + w : w;
+      if (!wrapped && ctx.measureText(test).width > maxW) { line1 = buf; buf = w; wrapped = true; }
+      else buf = test;
+    }
+    if (wrapped) line2 = buf; else line1 = buf;
+    ctx.fillText(line1, 24, 94);
+    if (line2) ctx.fillText(line2, 24, 94 + namePx + 6);
+    const nameBottom = line2 ? 94 + namePx * 2 + 6 + 18 : 94 + namePx + 18;
+
+    // Cuisine
+    ctx.fillStyle = "#ff6b35";
+    ctx.font = `600 13px system-ui,-apple-system,sans-serif`;
+    ctx.fillText(`${r.emoji || "🍽"}  ${(r.cuisine || "").toUpperCase()}`, 24, nameBottom);
+
+    // Rating · Price · Distance
+    const meta = [];
+    if (r.rating && r.rating !== "N/A") meta.push(`★ ${r.rating}`);
+    if (r.price)    meta.push(r.price);
+    if (r.distance) meta.push(r.distance);
+    ctx.fillStyle = "#8a8680";
+    ctx.font = `400 13px system-ui,-apple-system,sans-serif`;
+    ctx.fillText(meta.join("  ·  "), 24, nameBottom + 24);
+
+    // Address — truncated to fit
+    if (r.address) {
+      ctx.fillStyle = "#5a5652";
+      ctx.font = `400 12px system-ui,-apple-system,sans-serif`;
+      let addr = r.address;
+      while (addr.length > 1 && ctx.measureText(addr).width > maxW) addr = addr.slice(0, -4) + "…";
+      ctx.fillText(addr, 24, nameBottom + 48);
+    }
+
+    // Divider
+    ctx.strokeStyle = "#2e2d2a"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(24, H - 48); ctx.lineTo(W - 24, H - 48); ctx.stroke();
+
+    // Footer: "Matched with GrubMatch 🍽"
+    ctx.font = `400 12px system-ui,-apple-system,sans-serif`;
+    ctx.fillStyle = "#5a5652";
+    const prefix = "Matched with ";
+    ctx.fillText(prefix, 24, H - 20);
+    ctx.font = `700 13px system-ui,-apple-system,sans-serif`;
+    ctx.fillStyle = "#ff6b35";
+    ctx.fillText("GrubMatch 🍽", 24 + ctx.measureText(prefix).width, H - 20);
+
+    // Footer right — subtle logo circle
+    ctx.fillStyle = "rgba(255,107,53,0.12)";
+    ctx.beginPath(); ctx.arc(W - 36, H - 28, 20, 0, Math.PI * 2); ctx.fill();
+    ctx.font = "17px serif"; ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(255,107,53,0.55)";
+    ctx.fillText("🍽", W - 36, H - 21);
+    ctx.textAlign = "left";
+
+    canvas.toBlob(blob => resolve(blob), "image/png");
+  });
+}
+
+// Draws a rounded-rectangle path (caller fills/strokes).
+function _rrect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ── MATCH ──────────────────────────────────────────────────────────────────────
+async function showMatch(r, matchedByNames) {
+  if (!r) return;
+  S.matchedByNames   = matchedByNames || [];
+  S.matchedRestaurant = r;               // stored for share functionality
+
+  document.getElementById("match-name-title").textContent = r.name;
+  document.getElementById("match-cuisine").textContent    = r.cuisine;
+  document.getElementById("match-name").textContent       = r.name;
+  document.getElementById("match-rating").textContent     = r.rating;
+  document.getElementById("match-dist").textContent       = r.distance;
+  document.getElementById("match-price").textContent      = r.price;
+  document.getElementById("match-address").textContent    = r.address || "";
+
+  // Dynamic title: "You're both going to" for 2 players, "Your group is going to" for 3+
+  const titlePrefix = (matchedByNames && matchedByNames.length > 2)
+    ? "Your group is going to"
+    : "You're both going to";
+  document.getElementById("match-title-prefix").textContent = titlePrefix;
+
+  // "Liked by" line — shown whenever we have liker names
+  const likedByEl = document.getElementById("match-liked-by");
+  const likedStr  = formatLikedBy(matchedByNames);
+  if (likedStr) {
+    likedByEl.textContent  = `♥ liked by ${likedStr}`;
+    likedByEl.style.display = "block";
+  } else {
+    likedByEl.style.display = "none";
+  }
+
+  const imgEl     = document.getElementById("match-img-wrap");
+  const imgStyle  = `width:100%;height:200px;object-fit:cover;display:block;filter:saturate(1.28) sepia(0.12) hue-rotate(-8deg) brightness(1.04) contrast(1.06)`;
+  const wrapStyle = r.website ? `cursor:pointer;position:relative` : `position:relative`;
+  const wrapClick = r.website ? `onclick="window.open('${r.website}','_blank')"` : "";
+
+  if (r.image) {
+    imgEl.innerHTML = `
+      <div style="${wrapStyle}" ${wrapClick}>
+        <div id="match-img-skeleton" style="position:absolute;inset:0;background:linear-gradient(90deg,var(--surface) 25%,var(--border) 50%,var(--surface) 75%);background-size:200% 100%;animation:shimmer 1.4s infinite"></div>
+        <img src="${r.image}" style="${imgStyle};opacity:0;transition:opacity .4s ease"
+          onload="this.style.opacity='1';const sk=document.getElementById('match-img-skeleton');if(sk)sk.style.display='none';"
+          onerror="this.parentNode.outerHTML='<div class=\\'match-card-emoji\\'>${r.emoji||'🍽'}</div>'">
+      </div>`;
+  } else {
+    imgEl.innerHTML = `<div class="match-card-emoji" style="${wrapStyle}" ${wrapClick}>${r.emoji||'🍽'}</div>`;
+  }
+
+  const callBtn = document.getElementById("btn-call-persistent");
+  callBtn.style.display = r.phone ? "flex" : "none";
+  if (r.phone) {
+    callBtn.querySelector(".action-sub").textContent = r.phone;
+    callBtn.onclick = () => window.open(`tel:${r.phone.replace(/[^+\d]/g,"")}`, "_self");
+  }
+
+  switchTab(S.milesApart > 0.5 ? "dine" : "delivery");
+  showScreen("screen-match");
+  fireConfetti();
+  navigator.vibrate?.([80, 40, 80]); // haptic pulse — silent on unsupported devices
+  renderActionPanels(r, true);
+
+  let flags = {
+    delivery: r.delivery, reservable: r.reservable,
+    dineIn: r.dineIn, takeout: r.takeout,
+    website: r.website, phone: r.phone,
+  };
+
+  if ((flags.delivery === null || flags.website === null || flags.phone === null) && r.placeId) {
+    try {
+      const res  = await fetch(`/.netlify/functions/google?details=${encodeURIComponent(r.placeId)}`);
+      const data = await res.json();
+      if (data.delivery   !== undefined) flags.delivery   = flags.delivery   ?? data.delivery;
+      if (data.reservable !== undefined) flags.reservable = flags.reservable ?? data.reservable;
+      if (data.dineIn     !== undefined) flags.dineIn     = flags.dineIn     ?? data.dineIn;
+      if (data.website    !== undefined) flags.website    = flags.website    ?? data.website;
+      if (data.phone      !== undefined) flags.phone      = flags.phone      ?? data.phone;
+      if (flags.phone) {
+        callBtn.style.display = "flex";
+        callBtn.querySelector(".action-sub").textContent = flags.phone;
+        callBtn.onclick = () => window.open(`tel:${flags.phone.replace(/[^+\d]/g,"")}`, "_self");
+      }
+      if (flags.website && !r.website) {
+        const wrap = imgEl.querySelector("div");
+        if (wrap) {
+          wrap.style.cursor = "pointer";
+          wrap.onclick      = () => window.open(flags.website, "_blank");
+        }
+      }
+    } catch(e) { console.warn("[match] details fetch failed:", e.message); }
+  }
+
+  renderActionPanels({ ...r, ...flags }, false);
+}
+
+// ── PLATFORM LOGOS ────────────────────────────────────────────────────────────
+const PLATFORM_LOGOS = {
+  doordash:  `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#FF3008"/><path d="M7 7h6C16.9 7 20 10 20 13s-3.1 6-7 6H7V7z" fill="white"/><ellipse cx="13.2" cy="13" rx="2.9" ry="2.9" fill="#FF3008"/></svg>`,
+  ubereats:  `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#000"/><rect width="25" height="25" x=".5" y=".5" rx="5.5" fill="none" stroke="#3a3a3a" stroke-width="1"/><path d="M9 8v8.5c0 2.2 1.8 4 4 4s4-1.8 4-4V8" stroke="#06C167" stroke-width="2.5" stroke-linecap="round" fill="none"/><rect x="8.5" y="21" width="9" height="2" rx="1" fill="#06C167"/></svg>`,
+  grubhub:   `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#FF5602"/><path d="M18 10A6.5 6.5 0 1 0 18 17L13.5 17L13.5 13.5L18 13.5" stroke="white" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`,
+  opentable: `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#DA3743"/><line x1="9" y1="6" x2="9" y2="20" stroke="white" stroke-width="2.2" stroke-linecap="round"/><path d="M9 6Q6.5 7 6.5 9.5Q6.5 12 9 12.5" stroke="white" stroke-width="1.9" fill="none" stroke-linecap="round"/><circle cx="19.5" cy="13.5" r="4" stroke="white" stroke-width="2" fill="none"/></svg>`,
+  resy:      `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#2A2A2A"/><rect width="25" height="25" x=".5" y=".5" rx="5.5" fill="none" stroke="#3a3a3a" stroke-width="1"/><path d="M7 7h6c2.8 0 5 2 5 4.5 0 1.9-1.2 3.5-3 4.2L18 19h-2.8l-2.8-3.8H10V19H7V7z" fill="white"/><path d="M10 10v2.8h3c.9 0 1.8-.6 1.8-1.4 0-.8-.9-1.4-1.8-1.4H10z" fill="#FF462D"/></svg>`,
+  slice:     `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#FF2D2D"/><path d="M13 5L22 21Q13 24.5 4 21Z" fill="white"/><circle cx="11.5" cy="17" r="1.3" fill="#FF5500"/><circle cx="15.5" cy="14.5" r="1.1" fill="#FF5500"/><circle cx="13" cy="20.5" r="1" fill="#FF5500"/></svg>`,
+};
+
+function renderActionPanels(r, loading) {
+  const name    = encodeURIComponent(r.name);
+  const addr    = encodeURIComponent(r.address || r.name);
+  const isPizza = /pizza|pizzeria/i.test(r.cuisine + " " + r.name);
+
+  if (loading) {
+    document.getElementById("panel-dine").innerHTML = `
+      <div class="service-loading">🔍 Checking reservations…</div>
+      <button class="match-action-btn secondary" id="btn-directions">
+        <span class="action-icon">📍</span>
+        <span class="action-text"><span class="action-title">Get Directions</span><span class="action-sub">Google Maps</span></span>
+        <span class="action-arrow">→</span>
+      </button>`;
+    document.getElementById("panel-delivery").innerHTML = `<div class="service-loading">🔍 Checking delivery…</div>`;
+    document.getElementById("btn-directions").onclick = () => window.open(`https://maps.google.com/?q=${addr}`, "_blank");
+    return;
+  }
+
+  const showReservations = r.reservable !== false;
+  const cityHint = r.address ? r.address.split(",").slice(-2).join(",").trim() : "";
+  const otSearch = cityHint
+    ? `https://www.opentable.com/s?term=${name}&covers=2&dateTime=&metroId=&regionIds=&neighborhoodIds=&cuisineIds=&keyword=${encodeURIComponent(cityHint)}`
+    : `https://www.opentable.com/s?term=${name}&covers=2`;
+
+  document.getElementById("panel-dine").innerHTML = `
+    ${showReservations ? `
+    <button class="match-action-btn secondary" id="btn-opentable">
+      <span class="action-icon">${PLATFORM_LOGOS.opentable}</span>
+      <span class="action-text"><span class="action-title">Reserve on OpenTable</span><span class="action-sub">Check live availability</span></span>
+      <span class="action-arrow">→</span>
+    </button>
+    <button class="match-action-btn secondary" id="btn-resy">
+      <span class="action-icon">${PLATFORM_LOGOS.resy}</span>
+      <span class="action-text"><span class="action-title">Reserve on Resy</span><span class="action-sub">Check live availability</span></span>
+      <span class="action-arrow">→</span>
+    </button>` : `<div class="service-unavailable">🚶 No online reservations — just walk in!</div>`}
+    ${r.website ? `
+    <button class="match-action-btn secondary" id="btn-website-dine">
+      <span class="action-icon">${faviconImg(r.website)}</span>
+      <span class="action-text"><span class="action-title">Visit Website</span><span class="action-sub">${r.website.replace(/^https?:\/\/(www\.)?/,"").split("/")[0]}</span></span>
+      <span class="action-arrow">→</span>
+    </button>` : ""}
+    <button class="match-action-btn secondary" id="btn-directions">
+      <span class="action-icon">📍</span>
+      <span class="action-text"><span class="action-title">Get Directions</span><span class="action-sub">Google Maps</span></span>
+      <span class="action-arrow">→</span>
+    </button>`;
+
+  if (showReservations) {
+    document.getElementById("btn-opentable").onclick = () => window.open(otSearch, "_blank");
+    document.getElementById("btn-resy").onclick      = () => window.open(`https://resy.com/cities/search?query=${name}`, "_blank");
+  }
+  if (r.website) document.getElementById("btn-website-dine").onclick = () => window.open(r.website, "_blank");
+  document.getElementById("btn-directions").onclick = () => window.open(`https://maps.google.com/?q=${addr}`, "_blank");
+
+  const showDelivery = r.delivery !== false;
+  document.getElementById("panel-delivery").innerHTML = showDelivery ? `
+    <button class="match-action-btn secondary" id="btn-doordash">
+      <span class="action-icon">${PLATFORM_LOGOS.doordash}</span>
+      <span class="action-text"><span class="action-title">Order on DoorDash</span><span class="action-sub">Search this restaurant</span></span>
+      <span class="action-arrow">→</span>
+    </button>
+    <button class="match-action-btn secondary" id="btn-ubereats">
+      <span class="action-icon">${PLATFORM_LOGOS.ubereats}</span>
+      <span class="action-text"><span class="action-title">Order on Uber Eats</span><span class="action-sub">Search this restaurant</span></span>
+      <span class="action-arrow">→</span>
+    </button>
+    <button class="match-action-btn secondary" id="btn-grubhub">
+      <span class="action-icon">${PLATFORM_LOGOS.grubhub}</span>
+      <span class="action-text"><span class="action-title">Order on Grubhub</span><span class="action-sub">Search this restaurant</span></span>
+      <span class="action-arrow">→</span>
+    </button>
+    ${isPizza ? `
+    <button class="match-action-btn secondary" id="btn-slice">
+      <span class="action-icon">${PLATFORM_LOGOS.slice}</span>
+      <span class="action-text"><span class="action-title">Order on Slice</span><span class="action-sub">Pizza delivery specialist</span></span>
+      <span class="action-arrow">→</span>
+    </button>` : ""}
+    ${r.website ? `
+    <button class="match-action-btn secondary" id="btn-website-delivery">
+      <span class="action-icon">${faviconImg(r.website)}</span>
+      <span class="action-text"><span class="action-title">Visit Website</span><span class="action-sub">${r.website.replace(/^https?:\/\/(www\.)?/,"").split("/")[0]}</span></span>
+      <span class="action-arrow">→</span>
+    </button>` : ""}` : `
+    <div class="service-unavailable">🏠 This restaurant isn't on delivery platforms yet</div>
+    ${r.website ? `
+    <button class="match-action-btn secondary" id="btn-website-delivery" style="margin-top:8px">
+      <span class="action-icon">${faviconImg(r.website)}</span>
+      <span class="action-text"><span class="action-title">Visit Website</span><span class="action-sub">${r.website.replace(/^https?:\/\/(www\.)?/,"").split("/")[0]}</span></span>
+      <span class="action-arrow">→</span>
+    </button>` : ""}`;
+
+  if (showDelivery) {
+    document.getElementById("btn-doordash").onclick = () => window.open(`https://www.doordash.com/search/store/${name}/`, "_blank");
+    document.getElementById("btn-ubereats").onclick = () => window.open(`https://www.ubereats.com/search?q=${name}`, "_blank");
+    document.getElementById("btn-grubhub").onclick  = () => window.open(`https://www.grubhub.com/search?queryText=${name}`, "_blank");
+    if (isPizza) document.getElementById("btn-slice").onclick = () => window.open(`https://slicelife.com/restaurants?q=${name}`, "_blank");
+  }
+  if (r.website && document.getElementById("btn-website-delivery")) {
+    document.getElementById("btn-website-delivery").onclick = () => window.open(r.website, "_blank");
+  }
+}
+
+window.switchTab = function(tab) {
+  document.getElementById("tab-dine").classList.toggle("active", tab === "dine");
+  document.getElementById("tab-delivery").classList.toggle("active", tab === "delivery");
+  document.getElementById("panel-dine").classList.toggle("active", tab === "dine");
+  document.getElementById("panel-delivery").classList.toggle("active", tab === "delivery");
+};
+
+window.resetApp = () => {
+  S.unsubscribeFns.forEach(fn => fn());
+  S = {
+    sessionCode: null, playerId: PLAYER_ID, isHost: false,
+    userName: null,
+    radius: 1, cuisine: "", price: 0,
+    userLat: null, userLng: null, searchLat: null, searchLng: null,
+    milesApart: 0, matchThreshold: 2, maxPlayers: 8,
+    players: {},
+    restaurants: [], batches: [],
+    currentBatch: 0, currentCardIndex: 0,
+    myLikes: [], batchDecisions: [],
+    totalLiked: 0, totalPassed: 0, batchLiked: 0, batchPassed: 0,
+    isDragging: false, dragStartX: 0, dragCurrentX: 0,
+    unsubscribeFns: [], waitingForPartner: false, swiping: false,
+    listVersion: 0, previousRadius: null,
+    batchGeneration: 0, matchedByNames: [], matchedRestaurant: null,
+  };
+  showScreen("screen-landing");
+};
+
+// ── UI HELPERS ─────────────────────────────────────────────────────────────────
+function showLoadingOverlay(show, msg) {
+  const el = document.getElementById("loading-overlay");
+  if (show) { el.querySelector(".loading-msg").textContent = msg || "Loading…"; el.style.display = "flex"; }
+  else el.style.display = "none";
+}
+
+function showRadiusNotice(oldRadius, newRadius) {
+  document.getElementById("radius-notice-text").textContent =
+    `No matches within ${oldRadius} mi — expanding to ${newRadius} mi`;
+  const el = document.getElementById("radius-notice");
+  el.style.display = "block";
+  setTimeout(() => el.style.display = "none", 5000);
+}
+
+let _toastTimer = null;
+function showToast(msg, duration = 3000) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  if (_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => { t.classList.remove("show"); _toastTimer = null; }, duration);
+}
+
+window.addEventListener("load", async () => {
+  if (firebaseConfig.apiKey === "PASTE_YOUR_API_KEY") {
+    showBanner("⚠️ Firebase not configured — paste your Firebase config keys into this file.");
+    return;
+  }
+  try {
+    const res  = await fetch("/.netlify/functions/google?ping");
+    const data = await res.json();
+    console.log("🔍 GrubMatch API health check:", data);
+    if (!data.hasKey) {
+      showBanner("⚠️ GOOGLE_API_KEY is not set in Netlify — go to Site config → Environment variables");
+      return;
+    }
+    if (data.geocodeTest && !data.geocodeTest.startsWith("OK")) {
+      showBanner("⚠️ Google API error: " + data.geocodeTest);
+      return;
+    }
+    console.log("✅ API key confirmed working");
+  } catch(e) { console.warn("Health check skipped:", e.message); }
+});
+
+function showBanner(msg) {
+  const el = document.getElementById("config-banner");
+  el.textContent = msg;
+  el.style.display = "flex";
+}
+</script>
+
+<style>
+  :root {
+    --bg:#0f0e0c; --surface:#1a1916; --card:#222120; --border:#2e2d2a;
+    --accent:#ff6b35; --accent2:#ffd166; --green:#06d6a0; --red:#ef233c;
+    --text:#f5f0e8; --muted:#8a8680; --radius:20px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;overflow-x:hidden}
+  body::before{content:'';position:fixed;inset:0;background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.03'/%3E%3C/svg%3E");pointer-events:none;z-index:900;opacity:0.4}
+  h1,h2,h3{font-family:'Plus Jakarta Sans',sans-serif}
+
+  /* CONFIG BANNER */
+  #config-banner{display:none;position:fixed;top:0;left:0;right:0;z-index:2000;background:#ef233c;color:white;padding:12px 20px;font-size:13px;font-weight:500;align-items:center;justify-content:center;text-align:center;line-height:1.5}
+
+  /* LOADING OVERLAY */
+  #loading-overlay{display:none;position:fixed;inset:0;background:rgba(15,14,12,0.92);z-index:1500;flex-direction:column;align-items:center;justify-content:center;gap:16px}
+  .loading-spinner{width:48px;height:48px;border:3px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .loading-msg{color:var(--muted);font-size:15px}
+
+  .screen{display:none;min-height:100vh;padding:24px 20px 40px;max-width:440px;margin:0 auto}
+  .screen.active{display:flex;flex-direction:column}
+
+  /* LANDING */
+  #screen-landing{justify-content:space-between;align-items:center;text-align:center;padding-top:60px}
+  .logo-mark{width:80px;height:80px;background:var(--accent);border-radius:24px;display:flex;align-items:center;justify-content:center;font-size:36px;margin:0 auto 20px;box-shadow:0 0 60px rgba(255,107,53,0.4);animation:pulse 3s ease-in-out infinite}
+  @keyframes pulse{0%,100%{box-shadow:0 0 40px rgba(255,107,53,.3)}50%{box-shadow:0 0 80px rgba(255,107,53,.6)}}
+  .logo-text{font-family:'Plus Jakarta Sans',sans-serif;font-size:42px;font-weight:800;letter-spacing:-1px}
+  .logo-text span{color:var(--accent)}
+  .tagline{color:var(--muted);font-size:16px;margin-top:8px;font-weight:300}
+  .landing-mid{width:100%}
+  .role-buttons{display:flex;flex-direction:column;gap:12px;width:100%;margin-top:40px}
+
+  .btn-primary{background:var(--accent);color:white;border:none;border-radius:14px;padding:18px 24px;font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:700;cursor:pointer;transition:transform .15s,opacity .15s;width:100%}
+  .btn-primary:active{transform:scale(.97)}
+  .btn-primary:disabled{opacity:.5;cursor:not-allowed;transform:none}
+  .btn-secondary{background:var(--surface);color:var(--text);border:1.5px solid var(--border);border-radius:14px;padding:18px 24px;font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:700;cursor:pointer;transition:transform .15s;width:100%}
+  .btn-secondary:active{transform:scale(.97)}
+  .btn-ghost{background:transparent;color:var(--muted);border:none;font-size:14px;cursor:pointer;padding:10px;font-family:'Inter',sans-serif;width:100%;text-align:center}
+  .btn-share{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:13px;background:var(--surface);border:1.5px solid var(--border);border-radius:14px;color:var(--muted);font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;font-weight:700;cursor:pointer;transition:transform .15s,border-color .15s}
+  .btn-share:active{transform:scale(.97)}
+  .btn-share:hover{border-color:var(--accent);color:var(--accent)}
+  .btn-share-icon{font-size:16px;font-style:normal}
+
+  /* FORMS */
+  #screen-setup,#screen-join{justify-content:flex-start;gap:20px}
+  .screen-header{display:flex;align-items:center;gap:12px;padding-top:8px}
+  .back-btn{width:40px;height:40px;background:var(--surface);border:1.5px solid var(--border);border-radius:12px;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:18px;flex-shrink:0}
+  .screen-title{font-size:26px;font-weight:800}
+  .screen-sub{color:var(--muted);font-size:14px;margin-top:2px}
+  .form-group{display:flex;flex-direction:column;gap:8px}
+  .form-label{font-size:13px;font-weight:500;color:var(--muted);text-transform:uppercase;letter-spacing:.8px}
+  .form-input{background:var(--surface);border:1.5px solid var(--border);border-radius:12px;padding:14px 16px;color:var(--text);font-family:'Inter',sans-serif;font-size:16px;outline:none;transition:border-color .2s;width:100%}
+  .form-input:focus{border-color:var(--accent)}
+  .form-input::placeholder{color:var(--muted)}
+
+  .radius-selector{display:flex;gap:8px;flex-wrap:wrap}
+  .radius-chip{flex:1;min-width:60px;padding:10px 4px;background:var(--surface);border:1.5px solid var(--border);border-radius:10px;color:var(--muted);font-family:'Plus Jakarta Sans',sans-serif;font-size:13px;font-weight:700;cursor:pointer;text-align:center;transition:all .15s}
+  .radius-chip.selected{background:rgba(255,107,53,.15);border-color:var(--accent);color:var(--accent)}
+  .loc-toggle{display:flex;gap:8px}
+  .loc-chip{flex:1;padding:11px 8px;background:var(--surface);border:1.5px solid var(--border);border-radius:10px;color:var(--muted);font-family:'Plus Jakarta Sans',sans-serif;font-size:13px;font-weight:700;cursor:pointer;text-align:center;transition:all .15s}
+  .loc-chip.selected{background:rgba(255,107,53,.15);border-color:var(--accent);color:var(--accent)}
+
+  /* LOBBY SCREEN */
+  #screen-lobby{justify-content:flex-start;gap:16px}
+  .code-display{background:var(--surface);border:1.5px solid var(--border);border-radius:var(--radius);padding:24px;text-align:center}
+  .code-label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px}
+  .code-value{font-family:'Plus Jakarta Sans',sans-serif;font-size:48px;font-weight:800;letter-spacing:8px;color:var(--accent2);cursor:pointer}
+  .code-hint{font-size:13px;color:var(--muted);margin-top:12px}
+
+  /* Session info pills row */
+  .lobby-session-info{display:flex;gap:8px;flex-wrap:wrap}
+  .lobby-info-pill{display:inline-flex;align-items:center;gap:5px;background:var(--surface);border:1.5px solid var(--border);border-radius:20px;padding:6px 12px;font-size:12px;font-weight:600;color:var(--text);white-space:nowrap}
+
+  /* Player list */
+  .lobby-section{background:var(--surface);border:1.5px solid var(--border);border-radius:var(--radius);overflow:hidden}
+  .lobby-section-header{display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border);font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.6px}
+  #lobby-player-list{padding:8px}
+  .lobby-player-item{display:flex;align-items:center;gap:12px;padding:10px 8px;border-radius:10px;transition:background .15s}
+  .lobby-player-item:hover{background:rgba(255,255,255,.03)}
+  .lobby-player-avatar{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent2));display:flex;align-items:center;justify-content:center;font-family:'Plus Jakarta Sans',sans-serif;font-size:15px;font-weight:800;color:white;flex-shrink:0}
+  .lobby-player-name{flex:1;font-size:15px;font-weight:500}
+  .lobby-you-tag{display:inline-block;font-size:11px;font-weight:600;color:var(--accent);background:rgba(255,107,53,.12);border-radius:6px;padding:1px 6px;margin-left:6px;vertical-align:middle}
+  .lobby-player-check{color:var(--green);font-size:16px;font-weight:700;flex-shrink:0}
+
+  /* Host / guest controls in lobby */
+  #host-controls{width:100%}
+  #guest-controls{width:100%}
+  .waiting-indicator{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:14px;justify-content:center;padding:8px 0}
+  .dot-pulse{display:flex;gap:4px}
+  .dot-pulse span{width:6px;height:6px;background:var(--accent);border-radius:50%;animation:dotPulse 1.4s ease-in-out infinite}
+  .dot-pulse span:nth-child(2){animation-delay:.2s}
+  .dot-pulse span:nth-child(3){animation-delay:.4s}
+  @keyframes dotPulse{0%,80%,100%{opacity:.2;transform:scale(.8)}40%{opacity:1;transform:scale(1)}}
+
+  /* SWIPE */
+  #screen-swipe{justify-content:flex-start;padding-top:16px}
+  .swipe-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+  .session-info{font-size:13px;color:var(--muted)}
+  .batch-indicator{font-family:'Plus Jakarta Sans',sans-serif;font-size:13px;font-weight:700;color:var(--accent);background:rgba(255,107,53,.1);padding:4px 10px;border-radius:20px}
+  .progress-bar-wrap{height:3px;background:var(--border);border-radius:2px;margin-bottom:20px}
+  .progress-bar-fill{height:100%;background:var(--accent);border-radius:2px;transition:width .4s ease}
+  .card-stack{position:relative;height:390px;margin-bottom:20px}
+  .restaurant-card{position:absolute;inset:0;background:var(--card);border-radius:var(--radius);overflow:hidden;border:1.5px solid var(--border);transition:transform .3s ease,opacity .3s ease;cursor:grab;user-select:none;-webkit-user-select:none}
+  .restaurant-card.behind{transform:scale(.96) translateY(8px);opacity:.5;pointer-events:none}
+  .restaurant-card.swiping-right{transform:translateX(120%) rotate(12deg) !important;opacity:0}
+  .restaurant-card.swiping-left{transform:translateX(-120%) rotate(-12deg) !important;opacity:0}
+  .card-image{width:100%;height:200px;object-fit:cover;display:block;opacity:0;transition:opacity .3s ease;filter:saturate(1.28) sepia(0.12) hue-rotate(-8deg) brightness(1.04) contrast(1.06)}
+  .card-image.loaded{opacity:1}
+  .card-img-skeleton{width:100%;height:200px;background:linear-gradient(90deg,var(--surface) 25%,var(--border) 50%,var(--surface) 75%);background-size:200% 100%;animation:shimmer 1.4s infinite}
+  @keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+  .card-emoji-bg{width:100%;height:200px;display:flex;align-items:center;justify-content:center;font-size:80px;background:linear-gradient(135deg,var(--surface),var(--border))}
+  .card-body{padding:14px 16px 16px}
+  .card-cuisine{font-family:'Inter',sans-serif;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1.2px;color:var(--accent);margin-bottom:4px}
+  .card-name{font-family:'Plus Jakarta Sans',sans-serif;font-size:21px;font-weight:800;margin-bottom:6px;line-height:1.1}
+  .card-meta{display:flex;gap:12px;align-items:center;font-family:'Inter',sans-serif}
+  .card-rating{display:flex;align-items:center;gap:4px;font-size:14px}
+  .card-rating .star{color:var(--accent2)}
+  .card-distance{font-size:13px;color:var(--muted)}
+  .card-price{font-size:14px;color:var(--green);font-weight:500}
+  .card-address{font-family:'Inter',sans-serif;font-size:12px;color:var(--muted);margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .swipe-overlay{position:absolute;inset:0;border-radius:var(--radius);display:flex;align-items:center;justify-content:center;font-family:'Plus Jakarta Sans',sans-serif;font-size:36px;font-weight:800;letter-spacing:2px;opacity:0;transition:opacity .1s;pointer-events:none;z-index:10}
+  .overlay-like{background:rgba(6,214,160,.3);color:var(--green);border:3px solid var(--green)}
+  .overlay-nope{background:rgba(239,35,60,.3);color:var(--red);border:3px solid var(--red)}
+  .action-row{display:flex;gap:16px;justify-content:center;margin-bottom:16px}
+  .action-btn{width:68px;height:68px;border-radius:50%;border:none;cursor:pointer;font-size:26px;display:flex;align-items:center;justify-content:center;transition:transform .15s}
+  .action-btn:active{transform:scale(.92)}
+  .btn-nope{background:rgba(239,35,60,.15);border:2px solid rgba(239,35,60,.4);color:var(--red)}
+  .btn-like{background:rgba(6,214,160,.15);border:2px solid rgba(6,214,160,.4);color:var(--green)}
+  .batch-dots{display:flex;gap:8px;justify-content:center}
+  .batch-dot{width:8px;height:8px;border-radius:50%;background:var(--border);transition:all .3s}
+  .batch-dot.liked{background:var(--green)}
+  .batch-dot.disliked{background:var(--red)}
+  .batch-dot.current{background:var(--accent);transform:scale(1.4)}
+  .radius-notice{background:rgba(255,209,102,.08);border:1px solid rgba(255,209,102,.25);border-radius:12px;padding:12px 16px;font-size:13px;color:var(--accent2);text-align:center;display:none;margin-bottom:8px}
+
+  /* WAITING */
+  #screen-waiting{justify-content:center;align-items:center;text-align:center;gap:24px}
+  .waiting-icon{width:100px;height:100px;background:rgba(255,107,53,.1);border:2px solid rgba(255,107,53,.3);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:44px;animation:spin-slow 4s linear infinite}
+  @keyframes spin-slow{to{transform:rotate(360deg)}}
+  .waiting-title{font-size:28px;font-weight:800}
+  .waiting-sub{color:var(--muted);font-size:15px;max-width:280px;line-height:1.6}
+  .likes-tally{display:flex;gap:12px;background:var(--surface);border:1.5px solid var(--border);border-radius:14px;padding:16px 24px}
+  .tally-item{text-align:center}
+  .tally-num{font-family:'Plus Jakarta Sans',sans-serif;font-size:28px;font-weight:800;color:var(--green)}
+  .tally-label{font-size:12px;color:var(--muted);margin-top:2px}
+  .tally-divider{width:1px;background:var(--border)}
+
+  /* MATCH */
+  #screen-match{justify-content:center;align-items:center;text-align:center;gap:16px;padding-top:40px}
+  .match-badge{font-family:'Plus Jakarta Sans',sans-serif;font-size:13px;font-weight:700;letter-spacing:2px;text-transform:uppercase;color:var(--accent2);background:rgba(255,209,102,.1);border:1px solid rgba(255,209,102,.3);padding:6px 16px;border-radius:20px}
+  .match-title{font-size:32px;font-weight:800;line-height:1.1}
+  .match-title span{color:var(--accent)}
+  .match-card{background:var(--card);border:1.5px solid var(--border);border-radius:var(--radius);overflow:hidden;width:100%}
+  .match-card-emoji{width:100%;height:180px;display:flex;align-items:center;justify-content:center;font-size:90px;background:linear-gradient(135deg,var(--surface),var(--border))}
+  .match-card-body{padding:16px 20px 20px;text-align:left}
+  .match-card-cuisine{font-family:'Inter',sans-serif;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1.2px;color:var(--accent);margin-bottom:4px}
+  .match-card-name{font-family:'Plus Jakarta Sans',sans-serif;font-size:24px;font-weight:800;margin-bottom:8px}
+  .match-card-meta{display:flex;gap:14px;align-items:center;font-family:'Inter',sans-serif;font-size:14px;margin-bottom:6px}
+  .match-card-address{font-family:'Inter',sans-serif;font-size:13px;color:var(--muted)}
+  #confetti-canvas{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:800;display:none}
+  .match-actions{display:flex;flex-direction:column;gap:10px;width:100%}
+
+  /* ACTION TABS */
+  .action-tabs{display:flex;gap:0;width:100%;background:var(--surface);border:1.5px solid var(--border);border-radius:14px;padding:4px;overflow:hidden}
+  .action-tab{flex:1;padding:10px 8px;text-align:center;font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;font-weight:700;color:var(--muted);border-radius:10px;cursor:pointer;transition:all .2s}
+  .action-tab.active{background:var(--card);color:var(--text);box-shadow:0 2px 8px rgba(0,0,0,0.3)}
+  .action-panel{display:none;flex-direction:column;gap:10px;width:100%}
+  .action-panel.active{display:flex}
+  .match-action-btn{display:flex;align-items:center;gap:14px;width:100%;padding:14px 16px;border-radius:14px;border:1.5px solid var(--border);cursor:pointer;transition:transform .15s,box-shadow .15s;text-align:left;background:var(--surface);color:var(--text)}
+  .match-action-btn:active{transform:scale(.97)}
+  .match-action-btn.primary{background:var(--accent);color:white;border-color:var(--accent)}
+  .match-action-btn.secondary{background:var(--surface);color:var(--text);border-color:var(--border)}
+  .action-icon{font-size:22px;flex-shrink:0;width:32px;display:flex;align-items:center;justify-content:center}
+  .favicon-wrap{display:flex;align-items:center;justify-content:center;width:26px;height:26px}
+  .favicon-img{width:26px;height:26px;border-radius:6px;object-fit:contain;opacity:0;transition:opacity .25s ease}
+  .favicon-img.loaded{opacity:1}
+  .favicon-fallback{font-size:20px;line-height:1}
+  .action-text{display:flex;flex-direction:column;flex:1;gap:1px}
+  .action-title{font-family:'Plus Jakarta Sans',sans-serif;font-size:15px;font-weight:700;line-height:1}
+  .action-sub{font-family:'Inter',sans-serif;font-size:12px;opacity:0.75;font-weight:400}
+  .action-arrow{font-size:18px;opacity:0.6;flex-shrink:0}
+  .service-unavailable{width:100%;text-align:center;font-size:13px;color:var(--muted);padding:12px 16px;background:var(--surface);border:1.5px solid var(--border);border-radius:12px;line-height:1.4}
+  .service-loading{width:100%;text-align:center;font-size:13px;color:var(--muted);padding:12px 16px;background:var(--surface);border:1.5px dashed var(--border);border-radius:12px;line-height:1.4;opacity:0.7;animation:pulse 1.5s ease-in-out infinite}
+  .match-action-btn.call-btn{background:rgba(6,214,160,.12);border:1.5px solid rgba(6,214,160,.35);color:var(--green)}
+  .card-img-wrap{cursor:pointer}
+
+  /* PER-PLAYER DISTANCE PILLS on swipe cards */
+  .card-player-distances{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .card-player-dist-pill{display:inline-flex;align-items:center;gap:4px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);border-radius:20px;padding:3px 8px 3px 4px;font-size:11px;color:var(--muted);font-family:'Inter',sans-serif}
+  .card-player-initial{width:16px;height:16px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent2));display:inline-flex;align-items:center;justify-content:center;font-family:'Plus Jakarta Sans',sans-serif;font-size:9px;font-weight:800;color:white;flex-shrink:0}
+
+  /* LOBBY ERROR BANNER */
+  .lobby-error-banner{display:none;background:rgba(239,35,60,.1);border:1.5px solid rgba(239,35,60,.35);border-radius:12px;padding:12px 16px;font-size:13px;color:#ef233c;font-weight:500;text-align:center;line-height:1.5;width:100%}
+
+  /* MATCH LIKED-BY LINE */
+  .match-liked-by{display:none;font-size:13px;color:var(--muted);margin-top:6px;font-family:'Inter',sans-serif;letter-spacing:.1px}
+
+  .spacer{flex:1}
+  .toast{position:fixed;top:20px;left:50%;transform:translateX(-50%) translateY(-80px);background:var(--card);border:1.5px solid var(--border);border-radius:16px;padding:12px 20px;font-size:13px;font-weight:500;transition:transform .3s ease;z-index:999;max-width:90vw;white-space:normal;text-align:center;line-height:1.5}
+  .toast.show{transform:translateX(-50%) translateY(0)}
+  select.form-input{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238a8680' fill='none' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 16px center;padding-right:40px}
+  @keyframes slideUp{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+  .screen.active>*{animation:slideUp .35s ease forwards}
+  .screen.active>*:nth-child(2){animation-delay:.05s}
+  .screen.active>*:nth-child(3){animation-delay:.1s}
+</style>
+</head>
+<body>
+
+<div id="config-banner"></div>
+
+<div id="loading-overlay">
+  <div class="loading-spinner"></div>
+  <div class="loading-msg">Loading…</div>
+</div>
+
+<div id="toast" class="toast">✓</div>
+
+<!-- ── LANDING ─────────────────────────────────────────────────────────────── -->
+<div id="screen-landing" class="screen active">
+  <div>
+    <div class="logo-mark">🍽</div>
+    <div class="logo-text">Grub<span>Match</span></div>
+    <div class="tagline">Stop debating. Start eating.</div>
+  </div>
+  <div class="landing-mid">
+    <div class="role-buttons">
+      <button class="btn-primary" onclick="showScreen('screen-setup')">🔥 Start a Session</button>
+      <button class="btn-secondary" onclick="showScreen('screen-join')">👫 Join a Session</button>
+    </div>
+  </div>
+  <div style="text-align:center;color:var(--muted);font-size:12px">Everyone opens this page on their own phone</div>
+</div>
+
+<!-- ── SETUP ──────────────────────────────────────────────────────────────── -->
+<div id="screen-setup" class="screen">
+  <div class="screen-header">
+    <div class="back-btn" onclick="showScreen('screen-landing')">←</div>
+    <div><div class="screen-title">New Session</div><div class="screen-sub">Set up your group's preferences</div></div>
+  </div>
+
+  <div class="form-group">
+    <div class="form-label">Your Name</div>
+    <input class="form-input" id="setup-name" type="text" placeholder="e.g. Alex" />
+  </div>
+
+  <div class="form-group">
+    <div class="form-label">Your Location</div>
+    <div class="loc-toggle">
+      <div class="loc-chip selected" id="setup-gps-chip" onclick="setLocMode('setup','gps')">📍 Use GPS</div>
+      <div class="loc-chip" id="setup-manual-chip" onclick="setLocMode('setup','manual')">✏️ Enter manually</div>
+    </div>
+    <input type="hidden" id="setup-location-mode" value="gps" />
+    <input class="form-input" id="manual-location-input" type="text"
+      placeholder="e.g. Hartford, CT or 06103"
+      style="display:none;margin-top:8px" />
+  </div>
+
+  <!-- Radius section — always visible; affects delivery time for orderIn, search area for meetUp -->
+  <div class="form-group" id="radius-section">
+    <div class="form-label">Search Radius</div>
+    <div class="radius-selector">
+      <div class="radius-chip" onclick="selectRadius(this,.5)">½ mi</div>
+      <div class="radius-chip selected" onclick="selectRadius(this,1)">1 mi</div>
+      <div class="radius-chip" onclick="selectRadius(this,3)">3 mi</div>
+      <div class="radius-chip" onclick="selectRadius(this,5)">5 mi</div>
+      <div class="radius-chip" onclick="selectRadius(this,10)">10 mi</div>
+    </div>
+  </div>
+
+  <div class="form-group">
+    <div class="form-label">Cuisine (optional)</div>
+    <select class="form-input" id="setup-cuisine">
+      <option value="">Any cuisine</option>
+      <option value="italian">🍕 Italian / Pizza</option>
+      <option value="japanese">🍣 Japanese / Sushi</option>
+      <option value="mexican">🌮 Mexican</option>
+      <option value="burgers">🍔 Burgers</option>
+      <option value="chinese">🍜 Chinese</option>
+      <option value="healthy">🥗 Healthy / Salads</option>
+      <option value="bbq">🍗 BBQ</option>
+      <option value="indpak">🫕 Indian</option>
+      <option value="fastfood">🍟 Fast Food</option>
+      <option value="coffee">☕ Coffee Shops</option>
+      <option value="bars">🍺 Bars</option>
+    </select>
+  </div>
+
+  <div class="form-group">
+    <div class="form-label">Price Range (optional)</div>
+    <select class="form-input" id="setup-price">
+      <option value="0">Any price</option>
+      <option value="1">$ — Inexpensive</option>
+      <option value="2">$$ — Moderate</option>
+      <option value="3">$$$ — Expensive</option>
+      <option value="4">$$$$ — Very Expensive</option>
+    </select>
+  </div>
+
+  <button class="btn-primary" style="margin-top:24px" onclick="createSession()">Create Session & Get Code →</button>
+</div>
+
+<!-- ── LOBBY ───────────────────────────────────────────────────────────────── -->
+<div id="screen-lobby" class="screen">
+  <div class="screen-header">
+    <div class="back-btn" onclick="leaveLobby()">←</div>
+    <div>
+      <div class="screen-title" id="lobby-title">Your Lobby</div>
+      <div class="screen-sub" id="lobby-sub">Waiting for group members to join…</div>
+    </div>
+  </div>
+
+  <!-- Session code -->
+  <div class="code-display">
+    <div class="code-label">Session Code</div>
+    <div class="code-value" id="lobby-code">—</div>
+    <div class="code-hint">Tap to copy · Share with your group</div>
+  </div>
+
+  <!-- Error banner — shown when restaurant load fails mid-session -->
+  <div class="lobby-error-banner" id="lobby-error-banner"></div>
+
+  <!-- Session info pills -->
+  <div class="lobby-session-info">
+    <div class="lobby-info-pill" id="lobby-cuisine-pill">🍽 Any cuisine</div>
+    <div class="lobby-info-pill" id="lobby-radius-pill" style="display:none">📏 1 mi</div>
+  </div>
+
+  <!-- Live player list -->
+  <div class="lobby-section">
+    <div class="lobby-section-header">
+      <span>Group Members Joined</span>
+      <span id="lobby-player-count">0 / 8</span>
+    </div>
+    <div id="lobby-player-list">
+      <!-- populated by renderLobbyPlayerList() -->
+    </div>
+  </div>
+
+  <div class="spacer"></div>
+
+  <!-- Host controls -->
+  <div id="host-controls" style="display:none">
+    <button class="btn-primary" id="btn-start-matching" onclick="startMatching()" disabled>
+      Waiting for members…
+    </button>
+    <div style="font-size:12px;color:var(--muted);text-align:center;margin-top:10px;line-height:1.5">
+      Make sure everyone has joined before starting
+    </div>
+  </div>
+
+  <!-- Guest controls -->
+  <div id="guest-controls" style="display:none">
+    <div class="waiting-indicator">
+      <div class="dot-pulse"><span></span><span></span><span></span></div>
+      <span>Waiting for host to start…</span>
+    </div>
+  </div>
+</div>
+
+<!-- ── JOIN ────────────────────────────────────────────────────────────────── -->
+<div id="screen-join" class="screen">
+  <div class="screen-header">
+    <div class="back-btn" onclick="showScreen('screen-landing')">←</div>
+    <div><div class="screen-title">Join Session</div><div class="screen-sub">Enter the code from your host</div></div>
+  </div>
+  <div class="form-group">
+    <div class="form-label">Your Name</div>
+    <input class="form-input" id="join-name" type="text" placeholder="e.g. Jordan" />
+  </div>
+  <div class="form-group">
+    <div class="form-label">Your Location</div>
+    <div class="loc-toggle">
+      <div class="loc-chip selected" id="join-gps-chip" onclick="setLocMode('join','gps')">📍 Use GPS</div>
+      <div class="loc-chip" id="join-manual-chip" onclick="setLocMode('join','manual')">✏️ Enter manually</div>
+    </div>
+    <input type="hidden" id="join-location-mode" value="gps" />
+    <input class="form-input" id="join-manual-location-input" type="text"
+      placeholder="e.g. 1 Main St, Hartford CT or 06103"
+      style="display:none;margin-top:8px" />
+  </div>
+  <div class="form-group">
+    <div class="form-label">Session Code</div>
+    <input class="form-input" id="join-code" type="text" placeholder="e.g. 4829" maxlength="6"
+      inputmode="numeric" enterkeyhint="go"
+      style="font-family:'Plus Jakarta Sans',sans-serif;font-size:28px;letter-spacing:6px;font-weight:800" />
+  </div>
+  <button class="btn-primary" style="margin-top:24px" onclick="joinSession()">Join Session →</button>
+</div>
+
+<!-- ── SWIPING ─────────────────────────────────────────────────────────────── -->
+<div id="screen-swipe" class="screen">
+  <div class="swipe-header">
+    <div class="session-info">Session <span id="swipe-code-display" style="color:var(--accent);font-weight:700">—</span></div>
+    <div class="batch-indicator">Round <span id="batch-num">1</span></div>
+  </div>
+  <div class="progress-bar-wrap"><div class="progress-bar-fill" id="progress-fill" style="width:0%"></div></div>
+  <div class="radius-notice" id="radius-notice">📡 <span id="radius-notice-text"></span></div>
+  <div class="card-stack" id="card-stack"></div>
+  <div class="action-row">
+    <button class="action-btn btn-nope" onclick="swipe('left')" aria-label="Pass">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M5 5L19 19M19 5L5 19" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+      </svg>
+    </button>
+    <button class="action-btn btn-like" onclick="swipe('right')" aria-label="Like">
+      <svg width="26" height="24" viewBox="0 0 26 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M13 22.5C13 22.5 1.5 15 1.5 7.5C1.5 4.46243 3.96243 2 7 2C9.20914 2 11.1264 3.27483 12 5.11803C12.8736 3.27483 14.7909 2 17 2C20.0376 2 22.5 4.46243 22.5 7.5C22.5 15 13 22.5 13 22.5Z"/>
+      </svg>
+    </button>
+  </div>
+  <div class="batch-dots" id="batch-dots"></div>
+</div>
+
+<!-- ── WAITING ─────────────────────────────────────────────────────────────── -->
+<div id="screen-waiting" class="screen">
+  <div class="waiting-icon">⏳</div>
+  <div class="waiting-title">You're done!</div>
+  <div class="waiting-sub" id="waiting-sub">Waiting for the group to finish…</div>
+  <div class="likes-tally">
+    <div class="tally-item">
+      <div class="tally-num" id="tally-liked">0</div>
+      <div class="tally-label">You Liked</div>
+    </div>
+    <div class="tally-divider"></div>
+    <div class="tally-item">
+      <div class="tally-num" style="color:var(--red)" id="tally-disliked">0</div>
+      <div class="tally-label">Passed</div>
+    </div>
+  </div>
+</div>
+
+<!-- ── MATCH ───────────────────────────────────────────────────────────────── -->
+<div id="screen-match" class="screen">
+  <canvas id="confetti-canvas"></canvas>
+  <div class="match-badge">IT'S A MATCH</div>
+  <div class="match-title"><span id="match-title-prefix">You're both going to</span><br><span id="match-name-title">—</span></div>
+  <div class="match-liked-by" id="match-liked-by"></div>
+
+  <div class="match-card">
+    <div id="match-img-wrap"><div class="match-card-emoji">🍽</div></div>
+    <div class="match-card-body">
+      <div class="match-card-cuisine" id="match-cuisine">—</div>
+      <div class="match-card-name" id="match-name">—</div>
+      <div class="match-card-meta">
+        <span><span style="color:var(--accent2)">★</span> <span id="match-rating">—</span></span>
+        <span style="color:var(--muted)" id="match-dist">—</span>
+        <span style="color:var(--green)" id="match-price">—</span>
+      </div>
+      <div class="match-card-address" id="match-address"></div>
+    </div>
+  </div>
+
+  <button class="match-action-btn call-btn" id="btn-call-persistent" style="display:none;width:100%">
+    <span class="action-icon">📞</span>
+    <span class="action-text">
+      <span class="action-title">Call Restaurant</span>
+      <span class="action-sub"></span>
+    </span>
+    <span class="action-arrow">→</span>
+  </button>
+
+  <div class="action-tabs">
+    <div class="action-tab active" onclick="switchTab('dine')" id="tab-dine">🍽 Dine In</div>
+    <div class="action-tab" onclick="switchTab('delivery')" id="tab-delivery">🛵 Delivery</div>
+  </div>
+
+  <div class="action-panel active" id="panel-dine"></div>
+  <div class="action-panel" id="panel-delivery"></div>
+
+  <button class="btn-share" onclick="shareMatch()">
+    <span class="btn-share-icon">↑</span> Share This Match
+  </button>
+  <button class="btn-ghost" onclick="resetApp()" style="margin-top:4px">Start a New Session</button>
+</div>
+
+</body>
+</html>
