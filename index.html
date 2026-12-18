@@ -937,6 +937,85 @@ window.joinSession = async () => {
   }
 };
 
+// ── INVITE LINK + QR CODE ─────────────────────────────────────────────────────
+// Friends can join by tapping a link (…/?join=4829) or scanning a QR code in the
+// lobby, instead of typing the code. The link only fills in the code on the Join
+// screen; the person still adds their name and location and taps Join.
+// The QR drawing library is loaded from jsDelivr only when a lobby opens, and is
+// pinned to one version with an integrity hash so the file can't be swapped.
+function inviteUrl(code) {
+  return `${location.origin}${location.pathname}?join=${encodeURIComponent(code)}`;
+}
+
+let _qrLibPromise = null;
+function loadQrLib() {
+  if (window.qrcode) return Promise.resolve();
+  if (_qrLibPromise) return _qrLibPromise;
+  _qrLibPromise = new Promise((resolve, reject) => {
+    const sc = document.createElement("script");
+    sc.src         = "https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js";
+    sc.integrity   = "sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k";
+    sc.crossOrigin = "anonymous";
+    sc.onload  = resolve;
+    sc.onerror = () => { _qrLibPromise = null; reject(new Error("QR library failed to load")); };
+    document.head.appendChild(sc);
+  });
+  return _qrLibPromise;
+}
+
+// Draws the QR code for the current session. If the library can't load
+// (offline, blocked), the QR box just stays hidden — the code and link still work.
+async function renderInviteQr() {
+  const el = document.getElementById("lobby-qr");
+  if (!el || !S.sessionCode) return;
+  const code = S.sessionCode;
+  try {
+    await loadQrLib();
+    if (S.sessionCode !== code) return;           // left the lobby while loading
+    const qr = window.qrcode(0, "M");
+    qr.addData(inviteUrl(code));
+    qr.make();
+    el.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true, alt: `QR code to join session ${code}` });
+    el.style.display = "block";
+  } catch (e) {
+    el.style.display = "none";
+    console.warn("[invite] QR unavailable:", e.message);
+  }
+}
+
+// Share button: uses the phone's share sheet (Messages, WhatsApp…) when there is
+// one, otherwise copies the link.
+window.shareInvite = async () => {
+  if (!S.sessionCode) return;
+  const url  = inviteUrl(S.sessionCode);
+  const text = `Help pick where we eat! Join my GrubMatch (code ${S.sessionCode})`;
+  if (navigator.share) {
+    try { await navigator.share({ title: "Join my GrubMatch", text, url }); return; }
+    catch (e) { if (e.name === "AbortError") return; }
+  }
+  try { await navigator.clipboard.writeText(`${text}\n${url}`); showToast("🔗 Invite link copied!"); }
+  catch { showToast(`Share this link: ${url}`, 6000); }
+};
+
+// Runs once when the page opens: a ?join=CODE link goes straight to the Join
+// screen with the code filled in; ?spots opens Our Spots (used by the
+// "remind me to rate it" calendar reminder). The address bar is then cleaned up
+// so a refresh doesn't repeat it.
+function handleLaunchLink() {
+  const q    = new URLSearchParams(location.search);
+  const code = (q.get("join") || "").trim();
+  if (/^\d{4,6}$/.test(code)) {
+    document.getElementById("join-code").value = code;
+    showScreen("screen-join");
+    const nameEl = document.getElementById("join-name");
+    if (!nameEl.value) nameEl.focus();
+    showToast(`👋 Joining session ${code} — add your name and tap Join`, 4000);
+  } else if (q.has("spots")) {
+    openSpots();
+  }
+  if (q.has("join") || q.has("spots")) history.replaceState(null, "", location.pathname);
+}
+
 // ── LOBBY ──────────────────────────────────────────────────────────────────────
 function populateLobbyUI(isHost) {
   document.getElementById("lobby-code").textContent    = S.sessionCode;
@@ -958,6 +1037,9 @@ function populateLobbyUI(isHost) {
   document.getElementById("lobby-sub").textContent   = isHost
     ? "Waiting for group members to join…"
     : "Waiting for host to start…";
+
+  document.getElementById("lobby-qr").style.display = "none";
+  renderInviteQr();
 }
 
 function renderLobbyPlayerList() {
@@ -1761,6 +1843,8 @@ function showBanner(msg) {
   el.textContent = msg;
   el.style.display = "flex";
 }
+
+handleLaunchLink();
 </script>
 
 <style>
@@ -1845,6 +1929,12 @@ function showBanner(msg) {
   .code-label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px}
   .code-value{font-family:'Plus Jakarta Sans',sans-serif;font-size:48px;font-weight:800;letter-spacing:8px;color:var(--accent2);cursor:pointer}
   .code-hint{font-size:13px;color:var(--muted);margin-top:12px}
+  .invite-qr{width:148px;height:148px;margin:16px auto 0;background:#fff;border-radius:12px;padding:6px}
+  .invite-qr svg{width:100%;height:100%;display:block}
+  .invite-qr-hint{display:none;font-size:12px;color:var(--muted);margin-top:6px}
+  .invite-qr[style*="block"]+.invite-qr-hint{display:block}
+  .btn-invite{margin-top:14px;width:100%;background:var(--accent);color:white;border:none;border-radius:12px;padding:12px 16px;font-family:'Plus Jakarta Sans',sans-serif;font-size:15px;font-weight:700;cursor:pointer}
+  .btn-invite:active{transform:scale(.97)}
 
   /* Session info pills row */
   .lobby-session-info{display:flex;gap:8px;flex-wrap:wrap}
@@ -2094,7 +2184,10 @@ function showBanner(msg) {
   <div class="code-display">
     <div class="code-label">Session Code</div>
     <div class="code-value" id="lobby-code">—</div>
-    <div class="code-hint">Tap to copy · Share with your group</div>
+    <div class="code-hint">Tap the code to copy it</div>
+    <div class="invite-qr" id="lobby-qr" style="display:none"></div>
+    <div class="invite-qr-hint">Friends can scan this to join</div>
+    <button class="btn-invite" onclick="shareInvite()">🔗 Share invite link</button>
   </div>
 
   <!-- Error banner — shown when restaurant load fails mid-session -->
