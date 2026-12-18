@@ -125,7 +125,15 @@ function saveHistory(h) { try { localStorage.setItem(HISTORY_KEY, JSON.stringify
 function recordMatchInHistory(r, names) {
   if (!S.sessionCode || !r) return;
   const h = loadHistory();
-  if (h.some(x => x.code === S.sessionCode)) return;       // already saved
+  const old = h.find(x => x.code === S.sessionCode);
+  if (old) {
+    if (old.name === r.name) return;                        // already saved
+    // The group switched to the runner-up: replace the saved pick
+    Object.assign(old, { name: r.name, cuisine: r.cuisine || "", address: r.address || "",
+      emoji: r.emoji || "🍽", names: names || [], myRating: null });
+    saveHistory(h);
+    return;
+  }
   h.unshift({
     code: S.sessionCode, pid: S.playerId, name: r.name, cuisine: r.cuisine || "",
     address: r.address || "", emoji: r.emoji || "🍽", date: Date.now(),
@@ -519,15 +527,25 @@ async function advanceBatch(newBatch, newRadius, restaurantList) {
   console.log(`[advanceBatch] → batch ${newBatch} gen ${S.batchGeneration}`);
 }
 
-async function writeMatch(idx, likedByNames) {
-  await withTimeout(
-    updateDoc(sessionRef(S.sessionCode), {
-      status:         "matched",
-      matchedIndex:   idx,
-      matchedByNames: likedByNames || [],
-    }),
-    10000, "writeMatch"
-  );
+// runnerUp (optional): { index, names } — the next most-liked place, offered on
+// the match screen. If saving it is refused, the match is saved without it.
+async function writeMatch(idx, likedByNames, runnerUp) {
+  const base = {
+    status:         "matched",
+    matchedIndex:   idx,
+    matchedByNames: likedByNames || [],
+  };
+  if (runnerUp) {
+    try {
+      await withTimeout(updateDoc(sessionRef(S.sessionCode), {
+        ...base, runnerUpIndex: runnerUp.index, runnerUpNames: runnerUp.names,
+      }), 10000, "writeMatch");
+      return;
+    } catch (e) {
+      console.warn("[writeMatch] saving runner-up failed, saving match only:", e?.code || e?.message);
+    }
+  }
+  await withTimeout(updateDoc(sessionRef(S.sessionCode), base), 10000, "writeMatch");
 }
 
 // Soft reset — preserves all player subcollection docs; clears only session-level
@@ -584,6 +602,7 @@ function listenSession() {
       if (data.status === "matched" && data.matchedIndex != null && data.restaurantList) {
         S.lateJoinPending = false;
         S.restaurants = data.restaurantList;
+        S.shownMatchIndex = data.matchedIndex;
         await showMatch(S.restaurants[data.matchedIndex], data.matchedByNames || []);
       }
       return;
@@ -623,8 +642,12 @@ function listenSession() {
       return;
     }
 
-    // Match: fire on all devices
+    // Match: fire on all devices (again only if the pick changed, e.g. runner-up switch)
     if (data.status === "matched" && data.matchedIndex != null) {
+      S.runnerUp = data.runnerUpIndex != null && S.restaurants[data.runnerUpIndex]
+        ? { index: data.runnerUpIndex, names: data.runnerUpNames || [] } : null;
+      if (S.shownMatchIndex === data.matchedIndex) { renderRunnerUp(); return; }
+      S.shownMatchIndex = data.matchedIndex;
       await showMatch(S.restaurants[data.matchedIndex], data.matchedByNames || []);
       return;
     }
@@ -710,7 +733,14 @@ async function checkForMatch() {
     console.log(`[match] index ${i} (${S.restaurants[i]?.name}) → ${likers.length} like(s)`);
     if (likers.length >= S.matchThreshold) {
       console.log(`[match] ✓ Match at index ${i} — liked by: ${likers.map(p=>p.name).join(", ")}`);
-      await writeMatch(i, likers.map(p => p.name));
+      // Runner-up: the most-liked other place seen so far in this list (needs ≥ 1 like)
+      let runnerUp = null, best = 0;
+      for (let j = 0; j < batchEnd; j++) {
+        if (j === i) continue;
+        const who = players.filter(p => (p.likes || []).includes(j));
+        if (who.length > best) { best = who.length; runnerUp = { index: j, names: who.map(p => p.name) }; }
+      }
+      await writeMatch(i, likers.map(p => p.name), runnerUp);
       return;
     }
   }
@@ -1968,6 +1998,11 @@ async function showMatch(r, matchedByNames) {
     imgEl.innerHTML = `<div class="match-card-emoji" style="${wrapStyle}" ${wrapClick}>${r.emoji||'🍽'}</div>`;
   }
 
+  const dirBtn = document.getElementById("btn-directions-main");
+  dirBtn.onclick = () => window.open(`https://maps.google.com/?q=${encodeURIComponent(r.address || r.name)}`, "_blank");
+  dirBtn.querySelector(".action-sub").textContent = r.address || "Google Maps";
+  renderRunnerUp();
+
   const callBtn = document.getElementById("btn-call-persistent");
   callBtn.style.display = r.phone ? "flex" : "none";
   if (r.phone) {
@@ -2014,6 +2049,65 @@ async function showMatch(r, matchedByNames) {
   renderActionPanels({ ...r, ...flags }, false);
 }
 
+// ── BETTER ENDING: rate-it reminder + runner-up ───────────────────────────────
+// "Remind me to rate it" downloads a small calendar file (.ics) for tonight —
+// 9 pm, or 2 hours from now if it's already past 7 pm — with a link that opens
+// Our Spots. Phones open .ics files straight into the Calendar app.
+window.remindToRate = () => {
+  const r = S.matchedRestaurant; if (!r) return;
+  const start = new Date();
+  if (start.getHours() >= 19) start.setHours(start.getHours() + 2, 0, 0, 0);
+  else start.setHours(21, 0, 0, 0);
+  const end = new Date(start.getTime() + 15 * 60 * 1000);
+  const stamp = d => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  const icsText = t => String(t).replace(/\\/g, "\\\\").replace(/([,;])/g, "\\$1").replace(/\r?\n/g, "\\n");
+  const link = `${location.origin}${location.pathname}?spots`;
+  const ics = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//GrubMatch//EN", "BEGIN:VEVENT",
+    `UID:grubmatch-${S.sessionCode}-${Date.now()}@grubmatch`,
+    `DTSTAMP:${stamp(new Date())}`, `DTSTART:${stamp(start)}`, `DTEND:${stamp(end)}`,
+    `SUMMARY:${icsText(`Rate ${r.name} on GrubMatch ⭐`)}`,
+    `DESCRIPTION:${icsText(`How was ${r.name}? Tap to rate it for your group: ${link}`)}`,
+    `URL:${link}`,
+    "BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${icsText(`Rate ${r.name} on GrubMatch`)}`, "TRIGGER:PT0M", "END:VALARM",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
+  a.download = `rate-${(r.name || "spot").replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.ics`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  const when = start.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  showToast(`⭐ Reminder for ${when} — it's also saved in Our Spots`, 4000);
+};
+
+// Runner-up: the next most-liked place. Anyone can switch the whole group to it;
+// the old pick becomes the runner-up, so the group can switch back.
+function renderRunnerUp() {
+  const btn = document.getElementById("btn-runner-up"); if (!btn) return;
+  const ru = S.runnerUp, r = ru && S.restaurants[ru.index];
+  if (!r) { btn.style.display = "none"; return; }
+  btn.querySelector(".action-title").textContent = `Not feeling it? Switch to ${r.name}`;
+  btn.querySelector(".action-sub").textContent   = `Runner-up${ru.names.length ? " · liked by " + formatLikedBy(ru.names) : ""}`;
+  btn.style.display = "flex";
+}
+
+window.switchToRunnerUp = async () => {
+  const ru = S.runnerUp, r = ru && S.restaurants[ru.index];
+  if (!r) return;
+  if (!confirm(`Switch everyone's pick to ${r.name}?`)) return;
+  try {
+    await withTimeout(updateDoc(sessionRef(S.sessionCode), {
+      matchedIndex:   ru.index,
+      matchedByNames: ru.names,
+      runnerUpIndex:  S.shownMatchIndex,
+      runnerUpNames:  S.matchedByNames || [],
+    }), 8000, "switch");
+  } catch (e) {
+    showToast(`⚠️ Couldn't switch (${e?.code || e?.message})`, 5000);
+  }
+};
+
 // ── PLATFORM LOGOS ────────────────────────────────────────────────────────────
 const PLATFORM_LOGOS = {
   doordash:  `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#FF3008"/><path d="M7 7h6C16.9 7 20 10 20 13s-3.1 6-7 6H7V7z" fill="white"/><ellipse cx="13.2" cy="13" rx="2.9" ry="2.9" fill="#FF3008"/></svg>`,
@@ -2026,19 +2120,12 @@ const PLATFORM_LOGOS = {
 
 function renderActionPanels(r, loading) {
   const name    = encodeURIComponent(r.name);
-  const addr    = encodeURIComponent(r.address || r.name);
   const isPizza = /pizza|pizzeria/i.test(r.cuisine + " " + r.name);
 
   if (loading) {
     document.getElementById("panel-dine").innerHTML = `
-      <div class="service-loading">🔍 Checking reservations…</div>
-      <button class="match-action-btn secondary" id="btn-directions">
-        <span class="action-icon">📍</span>
-        <span class="action-text"><span class="action-title">Get Directions</span><span class="action-sub">Google Maps</span></span>
-        <span class="action-arrow">→</span>
-      </button>`;
+      <div class="service-loading">🔍 Checking reservations…</div>`;
     document.getElementById("panel-delivery").innerHTML = `<div class="service-loading">🔍 Checking delivery…</div>`;
-    document.getElementById("btn-directions").onclick = () => window.open(`https://maps.google.com/?q=${addr}`, "_blank");
     return;
   }
 
@@ -2065,19 +2152,13 @@ function renderActionPanels(r, loading) {
       <span class="action-icon">${faviconImg(r.website)}</span>
       <span class="action-text"><span class="action-title">Visit Website</span><span class="action-sub">${r.website.replace(/^https?:\/\/(www\.)?/,"").split("/")[0]}</span></span>
       <span class="action-arrow">→</span>
-    </button>` : ""}
-    <button class="match-action-btn secondary" id="btn-directions">
-      <span class="action-icon">📍</span>
-      <span class="action-text"><span class="action-title">Get Directions</span><span class="action-sub">Google Maps</span></span>
-      <span class="action-arrow">→</span>
-    </button>`;
+    </button>` : ""}`;
 
   if (showReservations) {
     document.getElementById("btn-opentable").onclick = () => window.open(otSearch, "_blank");
     document.getElementById("btn-resy").onclick      = () => window.open(`https://resy.com/cities/search?query=${name}`, "_blank");
   }
   if (r.website) document.getElementById("btn-website-dine").onclick = () => window.open(r.website, "_blank");
-  document.getElementById("btn-directions").onclick = () => window.open(`https://maps.google.com/?q=${addr}`, "_blank");
 
   const showDelivery = r.delivery !== false;
   document.getElementById("panel-delivery").innerHTML = showDelivery ? `
@@ -2731,6 +2812,15 @@ checkRejoin();
     </div>
   </div>
 
+  <button class="match-action-btn primary" id="btn-directions-main" style="width:100%">
+    <span class="action-icon">🧭</span>
+    <span class="action-text">
+      <span class="action-title">Get Directions</span>
+      <span class="action-sub">Google Maps</span>
+    </span>
+    <span class="action-arrow">→</span>
+  </button>
+
   <button class="match-action-btn call-btn" id="btn-call-persistent" style="display:none;width:100%">
     <span class="action-icon">📞</span>
     <span class="action-text">
@@ -2750,6 +2840,15 @@ checkRejoin();
 
   <button class="btn-share" onclick="shareMatch()">
     <span class="btn-share-icon">↑</span> Share This Match
+  </button>
+  <button class="btn-share" onclick="remindToRate()">⭐ Remind me to rate it tonight</button>
+  <button class="match-action-btn secondary" id="btn-runner-up" onclick="switchToRunnerUp()" style="display:none;width:100%">
+    <span class="action-icon">🔁</span>
+    <span class="action-text">
+      <span class="action-title">Not feeling it?</span>
+      <span class="action-sub">Runner-up</span>
+    </span>
+    <span class="action-arrow">→</span>
   </button>
   <button class="btn-ghost" onclick="resetApp()" style="margin-top:4px">Start a New Session</button>
 </div>
