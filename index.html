@@ -228,12 +228,16 @@ window.rejoinSession = async () => {
     S.searchLng      = data.searchLng;
     S.milesApart     = data.milesApart ?? 0;
     S.players        = {};
-    playersSnap.forEach(d => { S.players[d.id] = { id: d.id, ...d.data() }; });
+    playersSnap.forEach(d => { const p = d.data(); if (!p.pending && !p.declined) S.players[d.id] = { id: d.id, ...p }; });
     populateLobbyUI(S.isHost);
     renderRejoinBanner(null);
     saveActive();
 
-    if (data.status !== "lobby" && data.restaurantList?.length) {
+    if (me.pending) {
+      // Asked to join mid-game and the host hasn't answered yet
+      S.lateJoinPending = true;
+      showScreen("screen-late-wait");
+    } else if (data.status !== "lobby" && data.restaurantList?.length) {
       S.restaurants     = data.restaurantList;
       S.batches         = makeBatches(S.restaurants);
       S.listVersion     = data.listVersion || 1;
@@ -435,7 +439,8 @@ async function createSessionDoc(code) {
 }
 
 // Creates or updates a player document in the session's players subcollection.
-async function createPlayerDoc(code, pid, name, lat, lng) {
+// extra: optional fields, e.g. { pending: true } for a late joiner (see LATE JOINERS).
+async function createPlayerDoc(code, pid, name, lat, lng, extra = {}) {
   await setDoc(playerRef(code, pid), {
     name,
     lat,
@@ -444,17 +449,30 @@ async function createPlayerDoc(code, pid, name, lat, lng) {
     batch:    0,
     done:     false,
     joinedAt: serverTimestamp(),
+    ...extra,
   });
 }
 
 // Validates the session before a player joins; returns session data or false.
+// A session that is already swiping can still be joined: the player is added
+// as "pending" and the host lets them in (see LATE JOINERS).
+// alreadyMember is set when this phone is already in the session (e.g. they
+// typed the code again after a refresh) so the caller can rejoin instead.
 async function joinSessionDoc(code) {
   const snap = await getDoc(sessionRef(code));
   if (!snap.exists()) { showToast("❌ Session not found"); return false; }
   const data = snap.data();
-  if (data.status !== "lobby") { showToast("❌ This session has already started"); return false; }
+  if (data.status === "matched") { showToast("❌ This group already picked a place"); return false; }
+  if (data.status !== "lobby" && data.status !== "swiping") { showToast("❌ This session has already started"); return false; }
   const playersSnap = await getDocs(playersCol(code));
-  if (playersSnap.size >= data.maxPlayers) { showToast("❌ Session is full (max 8 members)"); return false; }
+  let members = 0, alreadyMember = false;
+  playersSnap.forEach(d => {
+    if (d.data().declined) return;
+    members++;
+    if (d.id === S.playerId) alreadyMember = true;
+  });
+  if (alreadyMember) return { ...data, alreadyMember };
+  if (members >= data.maxPlayers) { showToast("❌ Session is full (max 8 members)"); return false; }
   return data;
 }
 
@@ -559,6 +577,17 @@ function listenSession() {
   const rootUnsub = onSnapshot(sessionRef(S.sessionCode), async snap => {
     if (!snap.exists()) return;
     const data = snap.data();
+    S.lastRoot = data;   // late joiners load the current round from this once let in
+
+    // Waiting for the host to let us in: only react if the group finishes
+    if (S.lateJoinPending) {
+      if (data.status === "matched" && data.matchedIndex != null && data.restaurantList) {
+        S.lateJoinPending = false;
+        S.restaurants = data.restaurantList;
+        await showMatch(S.restaurants[data.matchedIndex], data.matchedByNames || []);
+      }
+      return;
+    }
 
     // Return all devices to lobby on soft reset
     if (data.status === "lobby" && S.swiping) {
@@ -633,14 +662,26 @@ function listenSession() {
 
   // ── Listener 2: Players subcollection ──────────────────────────────────────
   // Keeps S.players in sync for both lobby rendering and done-count checks.
+  // Pending (asked to join mid-game) and declined players are kept out of
+  // S.players so they never count toward "everyone is done" or the match vote.
   const playersUnsub = onSnapshot(playersCol(S.sessionCode), snap => {
     const activeIds = new Set();
+    const pending = {};
+    let me = null;
     snap.forEach(docSnap => {
-      S.players[docSnap.id] = { id: docSnap.id, ...docSnap.data() };
+      const p = { id: docSnap.id, ...docSnap.data() };
+      if (p.id === S.playerId) me = p;
+      if (p.declined) return;
+      if (p.pending) { pending[p.id] = p; return; }
+      S.players[docSnap.id] = p;
       activeIds.add(docSnap.id);
     });
     // Remove departed players
     Object.keys(S.players).forEach(pid => { if (!activeIds.has(pid)) delete S.players[pid]; });
+    S.pendingPlayers = pending;
+
+    if (S.isHost) renderJoinRequests();
+    if (S.lateJoinPending && me) onMyLateJoinAnswer(me);
 
     // Re-render lobby if currently visible
     if (document.getElementById("screen-lobby")?.classList.contains("active")) {
@@ -657,7 +698,7 @@ async function checkForMatch() {
   // listener timing — prevents stale data from causing a missed or false match.
   const playersSnap = await getDocs(playersCol(S.sessionCode));
   const players = [];
-  playersSnap.forEach(d => players.push({ id: d.id, ...d.data() }));
+  playersSnap.forEach(d => { const p = d.data(); if (!p.pending && !p.declined) players.push({ id: d.id, ...p }); });
 
   const batchStart = S.currentBatch * 5;
   const batchEnd   = Math.min(batchStart + 5, S.restaurants.length);
@@ -1057,21 +1098,117 @@ window.joinSession = async () => {
     const data = await joinSessionDoc(code);
     if (!data) return;
 
+    if (data.alreadyMember) {          // this phone is already in that session
+      rememberName(name === "Guest" ? "" : name);
+      saveActive();
+      return rejoinSession();
+    }
+
     S.radius      = data.radius      || 1;
     S.cuisine     = data.cuisine     || "";
     S.price       = data.price       || 0;
 
-    await createPlayerDoc(code, S.playerId, S.userName, S.userLat, S.userLng);
+    const late = data.status === "swiping";
+    await createPlayerDoc(code, S.playerId, S.userName, S.userLat, S.userLng, late ? { pending: true } : {});
     populateLobbyUI(false);
-    listenSession();
-    showScreen("screen-lobby");
     rememberName(name === "Guest" ? "" : name);
     saveActive();
+    if (late) {
+      S.lateJoinPending = true;
+      listenSession();
+      showScreen("screen-late-wait");
+      return;
+    }
+    listenSession();
+    showScreen("screen-lobby");
   } catch(e) {
     const detail = e?.code || e?.message || "unknown error";
     showToast(`❌ Firebase error: ${detail}`, 7000);
     console.error("[joinSession] full error:", e);
   }
+};
+
+// ── LATE JOINERS ──────────────────────────────────────────────────────────────
+// Someone who joins after matching started gets a player doc with pending:true
+// and waits on the "Asking to join" screen. The host sees a card on top of
+// whatever screen they're on: "Let in" sets pending:false (and resets their
+// likes for the current round), "Not now" sets declined:true. When a player is
+// let in, the match threshold is recalculated for the bigger group (same
+// majority rule as startMatching) and saved to the session doc.
+function renderJoinRequests() {
+  const el = document.getElementById("join-requests");
+  if (!el) return;
+  const list = Object.values(S.pendingPlayers || {});
+  if (!S.isHost || !list.length) { el.style.display = "none"; el.innerHTML = ""; return; }
+  el.innerHTML = list.map(p => `
+    <div class="join-request">
+      <div class="join-request-msg">🙋 <b>${esc(p.name)}</b> wants to join mid-round</div>
+      <div class="join-request-btns">
+        <button class="join-yes" onclick="answerJoinRequest('${esc(p.id)}', true)">Let in</button>
+        <button class="join-no"  onclick="answerJoinRequest('${esc(p.id)}', false)">Not now</button>
+      </div>
+    </div>`).join("");
+  el.style.display = "block";
+}
+
+window.answerJoinRequest = async (pid, letIn) => {
+  const p = S.pendingPlayers?.[pid];
+  if (!p || !S.isHost) return;
+  delete S.pendingPlayers[pid];
+  renderJoinRequests();
+  try {
+    if (letIn) {
+      await withTimeout(updateDoc(playerRef(S.sessionCode, pid),
+        { pending: false, likes: [], batch: S.currentBatch, done: false }), 8000, "let in");
+      const count = Object.keys(S.players).length + 1;
+      S.matchThreshold = count <= 2 ? 2 : Math.floor(count / 2) + 1;
+      await withTimeout(updateDoc(sessionRef(S.sessionCode), { matchThreshold: S.matchThreshold }), 8000, "threshold");
+      showToast(`✅ ${p.name} joined — ${S.matchThreshold} of ${count} likes now make a match`, 4000);
+    } else {
+      await withTimeout(updateDoc(playerRef(S.sessionCode, pid), { pending: false, declined: true }), 8000, "decline");
+    }
+  } catch (e) {
+    showToast(`⚠️ Couldn't answer ${p.name}'s request (${e?.code || e?.message})`, 5000);
+    console.error("[joinRequest]", e);
+  }
+};
+
+// Runs on the late joiner's phone whenever their own player doc changes.
+function onMyLateJoinAnswer(me) {
+  if (me.declined) {
+    S.lateJoinPending = false;
+    showToast("The host said not now — maybe next time!", 5000);
+    resetApp();
+    return;
+  }
+  if (me.pending) return;
+  // Let in: load the round the group is on right now
+  S.lateJoinPending = false;
+  const d = S.lastRoot;
+  if (d && d.status === "swiping" && d.restaurantList?.length) {
+    S.restaurants     = d.restaurantList;
+    S.batches         = makeBatches(S.restaurants);
+    S.listVersion     = d.listVersion || 1;
+    S.batchGeneration = d.batchGeneration || 0;
+    S.radius          = d.radius || S.radius;
+    S.milesApart      = d.milesApart ?? 0;
+    S.matchThreshold  = d.matchThreshold || S.matchThreshold;
+    S.swiping         = true;
+    S.myLikes         = [];
+    loadBatch(d.currentBatch || 0);
+    showScreen("screen-swipe");
+  } else {
+    showScreen("screen-lobby");
+    renderLobbyPlayerList();
+  }
+  showToast("🎉 You're in! Start swiping");
+}
+
+window.cancelLateJoin = async () => {
+  const code = S.sessionCode, pid = S.playerId;
+  S.lateJoinPending = false;
+  resetApp();
+  try { await updateDoc(playerRef(code, pid), { pending: false, declined: true }); } catch {}
 };
 
 // ── INVITE LINK + QR CODE ─────────────────────────────────────────────────────
@@ -1211,6 +1348,7 @@ window.leaveLobby = () => {
     if (!confirm(`Leaving will end the session for all ${guestCount + 1} members. Go back?`)) return;
   }
   clearActive();
+  document.getElementById("join-requests").style.display = "none";
   S.unsubscribeFns.forEach(fn => fn());
   S.unsubscribeFns = [];
   // Restore setup form values so the host doesn't lose their choices
@@ -1914,6 +2052,7 @@ window.resetApp = () => {
   S.unsubscribeFns.forEach(fn => fn());
   clearActive();
   prefillNames();
+  document.getElementById("join-requests").style.display = "none";
   S = {
     sessionCode: null, playerId: PLAYER_ID, isHost: false,
     userName: null,
@@ -2150,7 +2289,14 @@ checkRejoin();
   .radius-notice{background:rgba(255,209,102,.08);border:1px solid rgba(255,209,102,.25);border-radius:12px;padding:12px 16px;font-size:13px;color:var(--accent2);text-align:center;display:none;margin-bottom:8px}
 
   /* WAITING */
-  #screen-waiting{justify-content:center;align-items:center;text-align:center;gap:24px}
+  #screen-waiting,#screen-late-wait{justify-content:center;align-items:center;text-align:center;gap:24px}
+  #join-requests{position:fixed;top:12px;left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:416px;z-index:998}
+  .join-request{background:var(--card);border:1.5px solid var(--accent2);border-radius:16px;padding:12px 14px;margin-bottom:8px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+  .join-request-msg{font-size:14px;margin-bottom:10px}
+  .join-request-btns{display:flex;gap:8px}
+  .join-request-btns button{flex:1;border-radius:10px;padding:10px;font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:14px;cursor:pointer}
+  .join-yes{background:var(--green);color:#0f0e0c;border:none}
+  .join-no{background:var(--surface);color:var(--text);border:1.5px solid var(--border)}
   .waiting-icon{width:100px;height:100px;background:rgba(255,107,53,.1);border:2px solid rgba(255,107,53,.3);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:44px;animation:spin-slow 4s linear infinite}
   @keyframes spin-slow{to{transform:rotate(360deg)}}
   .waiting-title{font-size:28px;font-weight:800}
@@ -2231,6 +2377,7 @@ checkRejoin();
 </div>
 
 <div id="toast" class="toast">✓</div>
+<div id="join-requests" style="display:none"></div>
 
 <!-- ── LANDING ─────────────────────────────────────────────────────────────── -->
 <div id="screen-landing" class="screen active">
@@ -2459,6 +2606,14 @@ checkRejoin();
       <div class="tally-label">Passed</div>
     </div>
   </div>
+</div>
+
+<!-- ── LATE JOIN: waiting for the host ─────────────────────────────────────── -->
+<div id="screen-late-wait" class="screen">
+  <div class="waiting-icon" style="animation:none">🙋</div>
+  <div class="waiting-title">Asking to join…</div>
+  <div class="waiting-sub">This group already started swiping. We've asked the host to let you in — hang tight.</div>
+  <button class="btn-ghost" onclick="cancelLateJoin()">Cancel</button>
 </div>
 
 <!-- ── MATCH ───────────────────────────────────────────────────────────────── -->
