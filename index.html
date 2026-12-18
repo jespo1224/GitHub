@@ -452,6 +452,7 @@ function listenSession() {
       S.matchThreshold = data.matchThreshold || S.matchThreshold;
       S.restaurants    = data.restaurantList;
       S.batches        = makeBatches(S.restaurants);
+      S.myLikes        = [];   // likes are positions in the list, so a new list starts empty
       S.batchGeneration = data.batchGeneration || 0;
       showLoadingOverlay(false);
       loadBatch(data.currentBatch || 0);
@@ -565,6 +566,7 @@ async function checkForMatch() {
 
     S.restaurants = fresh;
     S.batches     = makeBatches(S.restaurants);
+    S.myLikes     = [];   // old likes point at positions in the old list
     showRadiusNotice(oldRadius, newRadius);
     await advanceBatch(0, newRadius, S.restaurants);
     // Host loads batch 0 of new list directly — listener handles non-hosts
@@ -827,6 +829,7 @@ window.startMatching = async () => {
 
   S.restaurants = raw;
   S.batches     = makeBatches(S.restaurants);
+  S.myLikes     = [];   // fresh list → fresh likes (matters after "Start Matching" is pressed again)
   S.listVersion = 1;
 
   // Reset all player docs and publish the restaurant list.
