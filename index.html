@@ -111,6 +111,35 @@ let S = {
   matchedRestaurant: null,          // stored for share functionality
 };
 
+// ── SAFETY: escape text before putting it in HTML ────────────────────────────
+// Names typed by other players (and text from Google) must never be treated as HTML.
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+
+// ── OUR SPOTS: saved matches + after-dinner ratings ──────────────────────────
+// Each phone remembers the matches it was part of (localStorage). A rating is also
+// written to that player's own doc in the old session, so the whole group can see it.
+const HISTORY_KEY = "gm_history";
+function loadHistory() { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch { return []; } }
+function saveHistory(h) { try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(0, 50))); } catch {} }
+function recordMatchInHistory(r, names) {
+  if (!S.sessionCode || !r) return;
+  const h = loadHistory();
+  if (h.some(x => x.code === S.sessionCode)) return;       // already saved
+  h.unshift({
+    code: S.sessionCode, pid: S.playerId, name: r.name, cuisine: r.cuisine || "",
+    address: r.address || "", emoji: r.emoji || "🍽", date: Date.now(),
+    names: names || [], myName: S.userName || "", myRating: null,
+  });
+  saveHistory(h);
+}
+function iLikedIt(entry) { return !entry.names.length || entry.names.includes(entry.myName); }
+function updateSpotsBadge() {
+  const el = document.getElementById("spots-badge"); if (!el) return;
+  const n = loadHistory().filter(x => x.myRating == null && iLikedIt(x)).length;
+  el.textContent = n ? `⭐ Our Spots (${n} to rate)` : "⭐ Our Spots";
+}
+
 // ── GEOGRAPHIC HELPERS ────────────────────────────────────────────────────────
 // Generalised centroid — handles N ≥ 1 locations via 3D vector averaging.
 // N=2 is mathematically identical to the previous midpoint() function.
@@ -600,8 +629,68 @@ function cardDistance(r) {
 function showScreen(id) {
   document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
   document.getElementById(id).classList.add("active");
+  if (id === "screen-landing") updateSpotsBadge();
 }
 window.showScreen = showScreen;
+
+// ── OUR SPOTS SCREEN ──────────────────────────────────────────────────────────
+window.openSpots = () => { showScreen("screen-spots"); renderSpots(); };
+
+window.rateSpot = async (code, stars) => {
+  const h = loadHistory(); const e = h.find(x => x.code === code); if (!e) return;
+  e.myRating = stars; saveHistory(h);
+  renderSpots();
+  try {
+    await withTimeout(updateDoc(playerRef(code, e.pid), { rating: stars, ratedAt: Date.now() }), 8000, "save rating");
+    showToast("Thanks! Your group can see your rating.");
+  } catch (err) {
+    showToast("Saved on this phone. Couldn't share it with the group yet.", 4000);
+    console.warn("[rateSpot]", err?.code || err?.message);
+  }
+  renderSpots();
+};
+
+async function groupRatingsLine(entry) {
+  try {
+    const snap = await getDocs(playersCol(entry.code));
+    const rated = [], waiting = [];
+    snap.forEach(d => {
+      const p = d.data();
+      if (entry.names.length && !entry.names.includes(p.name)) return;   // only people who liked it
+      (p.rating != null ? rated : waiting).push(p);
+    });
+    if (!rated.length && !waiting.length) return "";
+    const avg = rated.length ? (rated.reduce((a, p) => a + p.rating, 0) / rated.length).toFixed(1) : null;
+    const parts = rated.map(p => `${esc(p.name)} ${"★".repeat(p.rating)}`);
+    const wait  = waiting.length ? ` · waiting on ${waiting.map(p => esc(p.name)).join(", ")}` : "";
+    return (avg ? `Group average <b>${avg}★</b> — ` : "") + parts.join(" · ") + wait;
+  } catch { return ""; }
+}
+
+async function renderSpots() {
+  const el = document.getElementById("spots-list"); if (!el) return;
+  const h = loadHistory();
+  if (!h.length) { el.innerHTML = `<div class="spots-empty">No spots yet.<br>Once your group matches on a restaurant, it shows up here so you can rate it after you eat.</div>`; return; }
+  el.innerHTML = h.map(e => {
+    const date = new Date(e.date).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const withWho = e.names.length ? `With ${e.names.map(esc).join(", ")}` : "";
+    const stars = iLikedIt(e)
+      ? `<div class="spot-stars">${[1,2,3,4,5].map(n =>
+          `<button class="star-btn${e.myRating >= n ? " on" : ""}" aria-label="${n} star${n>1?"s":""}" onclick="rateSpot('${esc(e.code)}',${n})">★</button>`).join("")}
+          <span class="spot-stars-label">${e.myRating ? "Your rating" : "How was it? Tap to rate"}</span></div>`
+      : `<div class="spot-note">You didn't vote for this one, so only the others rate it.</div>`;
+    return `<div class="spot-card">
+      <div class="spot-top"><span class="spot-emoji">${esc(e.emoji)}</span>
+        <div><div class="spot-name">${esc(e.name)}</div>
+        <div class="spot-sub">${esc(e.cuisine)} · ${date}${withWho ? " · " + withWho : ""}</div></div></div>
+      ${stars}
+      <div class="spot-group" id="spot-group-${esc(e.code)}"></div>
+    </div>`;
+  }).join("");
+  for (const e of h) {
+    groupRatingsLine(e).then(html => { const g = document.getElementById(`spot-group-${e.code}`); if (g) g.innerHTML = html; });
+  }
+}
 
 
 // ── SETUP ──────────────────────────────────────────────────────────────────────
@@ -651,6 +740,12 @@ window.createSession = async () => {
   S.userLng = loc.lng;
 
   try {
+    // Never overwrite an existing session: pick a new code until it is unused.
+    for (let i = 0; i < 25; i++) {
+      const taken = await getDoc(sessionRef(S.sessionCode));
+      if (!taken.exists()) break;
+      S.sessionCode = String(Math.floor(1000 + Math.random() * 9000));
+    }
     await createSessionDoc(S.sessionCode);
     await createPlayerDoc(S.sessionCode, S.playerId, S.userName, S.userLat, S.userLng);
     populateLobbyUI(true);
@@ -869,8 +964,8 @@ function renderLobbyPlayerList() {
 
   el.innerHTML = players.map(p => `
     <div class="lobby-player-item">
-      <div class="lobby-player-avatar">${p.name.charAt(0).toUpperCase()}</div>
-      <span class="lobby-player-name">${p.name}${p.id === S.playerId ? " <span class='lobby-you-tag'>You</span>" : ""}</span>
+      <div class="lobby-player-avatar">${esc((p.name || "?").charAt(0).toUpperCase())}</div>
+      <span class="lobby-player-name">${esc(p.name)}${p.id === S.playerId ? " <span class='lobby-you-tag'>You</span>" : ""}</span>
       <span class="lobby-player-check">✓</span>
     </div>
   `).join("");
@@ -980,12 +1075,12 @@ function buildCard(r, idx) {
   card.id        = `card-${idx}`;
   card.dataset.idx = idx;
 
-  const websiteAttr = r.website ? `data-website="${r.website}"` : "";
+  const websiteAttr = r.website ? `data-website="${esc(r.website)}"` : "";
 
   const imgHtml = r.image
     ? `<div class="card-img-wrap" style="position:relative;height:200px;overflow:hidden" ${websiteAttr}>
         <div class="card-img-skeleton" style="position:absolute;inset:0"></div>
-        <img class="card-image" src="${r.image}" alt="${r.name}"
+        <img class="card-image" src="${esc(r.image)}" alt="${esc(r.name)}"
           onload="this.classList.add('loaded');this.previousElementSibling.style.display='none'"
           onerror="this.parentNode.outerHTML='<div class=\\'card-emoji-bg\\'>${r.emoji}</div>'">
        </div>`
@@ -1001,7 +1096,7 @@ function buildCard(r, idx) {
     const pills = players.map(p => {
       const d = milesApart(p.lat, p.lng, r.lat, r.lng);
       const label = d < 0.1 ? "Nearby" : `${d.toFixed(1)} mi`;
-      const initial = (p.name || "?").charAt(0).toUpperCase();
+      const initial = esc((p.name || "?").charAt(0).toUpperCase());
       return `<div class="card-player-dist-pill"><span class="card-player-initial">${initial}</span>${label}</div>`;
     }).join("");
     return `<div class="card-player-distances">${pills}</div>`;
@@ -1012,14 +1107,14 @@ function buildCard(r, idx) {
     <div class="swipe-overlay overlay-nope" id="overlay-nope-${idx}">✕ NOPE</div>
     ${imgHtml}
     <div class="card-body">
-      <div class="card-cuisine">${r.cuisine}</div>
-      <div class="card-name">${r.name}</div>
+      <div class="card-cuisine">${esc(r.cuisine)}</div>
+      <div class="card-name">${esc(r.name)}</div>
       <div class="card-meta">
         <div class="card-rating"><span class="star">★</span> ${r.rating}</div>
         <div class="card-distance">${cardDistance(r)}</div>
         <div class="card-price">${r.price}</div>
       </div>
-      ${r.address ? `<div class="card-address">${r.address}</div>` : ""}
+      ${r.address ? `<div class="card-address">${esc(r.address)}</div>` : ""}
       ${playerDistancePills}
     </div>`;
   return card;
@@ -1383,6 +1478,7 @@ async function showMatch(r, matchedByNames) {
   if (!r) return;
   S.matchedByNames   = matchedByNames || [];
   S.matchedRestaurant = r;               // stored for share functionality
+  recordMatchInHistory(r, S.matchedByNames);   // remember it for "Our Spots"
 
   document.getElementById("match-name-title").textContent = r.name;
   document.getElementById("match-cuisine").textContent    = r.cuisine;
@@ -1702,6 +1798,19 @@ function showBanner(msg) {
   .btn-primary:disabled{opacity:.5;cursor:not-allowed;transform:none}
   .btn-secondary{background:var(--surface);color:var(--text);border:1.5px solid var(--border);border-radius:14px;padding:18px 24px;font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:700;cursor:pointer;transition:transform .15s;width:100%}
   .btn-secondary:active{transform:scale(.97)}
+  .spots-empty{color:var(--muted);text-align:center;line-height:1.6;padding:40px 12px;font-size:14px}
+  .spot-card{background:var(--surface);border:1.5px solid var(--border);border-radius:16px;padding:14px 16px;margin-bottom:12px}
+  .spot-top{display:flex;gap:12px;align-items:center}
+  .spot-emoji{font-size:30px}
+  .spot-name{font-family:'Plus Jakarta Sans',sans-serif;font-weight:800;font-size:17px}
+  .spot-sub{color:var(--muted);font-size:12px;margin-top:2px}
+  .spot-stars{display:flex;align-items:center;gap:2px;margin-top:10px}
+  .star-btn{background:none;border:none;font-size:30px;line-height:1;color:var(--border);cursor:pointer;padding:2px 3px}
+  .star-btn.on{color:var(--accent2)}
+  .spot-stars-label{color:var(--muted);font-size:12px;margin-left:8px}
+  .spot-note{color:var(--muted);font-size:12px;margin-top:10px}
+  .spot-group{color:var(--muted);font-size:12px;margin-top:8px;line-height:1.5}
+  .spot-group b{color:var(--text)}
   .btn-ghost{background:transparent;color:var(--muted);border:none;font-size:14px;cursor:pointer;padding:10px;font-family:'Inter',sans-serif;width:100%;text-align:center}
   .btn-share{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:13px;background:var(--surface);border:1.5px solid var(--border);border-radius:14px;color:var(--muted);font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;font-weight:700;cursor:pointer;transition:transform .15s,border-color .15s}
   .btn-share:active{transform:scale(.97)}
@@ -1894,6 +2003,7 @@ function showBanner(msg) {
     <div class="role-buttons">
       <button class="btn-primary" onclick="showScreen('screen-setup')">🔥 Start a Session</button>
       <button class="btn-secondary" onclick="showScreen('screen-join')">👫 Join a Session</button>
+      <button class="btn-secondary" id="spots-badge" onclick="openSpots()">⭐ Our Spots</button>
     </div>
   </div>
   <div style="text-align:center;color:var(--muted);font-size:12px">Everyone opens this page on their own phone</div>
@@ -1908,7 +2018,7 @@ function showBanner(msg) {
 
   <div class="form-group">
     <div class="form-label">Your Name</div>
-    <input class="form-input" id="setup-name" type="text" placeholder="e.g. Alex" />
+    <input class="form-input" id="setup-name" type="text" maxlength="20" placeholder="e.g. Alex" />
   </div>
 
   <div class="form-group">
@@ -2033,7 +2143,7 @@ function showBanner(msg) {
   </div>
   <div class="form-group">
     <div class="form-label">Your Name</div>
-    <input class="form-input" id="join-name" type="text" placeholder="e.g. Jordan" />
+    <input class="form-input" id="join-name" type="text" maxlength="20" placeholder="e.g. Jordan" />
   </div>
   <div class="form-group">
     <div class="form-label">Your Location</div>
@@ -2053,6 +2163,15 @@ function showBanner(msg) {
       style="font-family:'Plus Jakarta Sans',sans-serif;font-size:28px;letter-spacing:6px;font-weight:800" />
   </div>
   <button class="btn-primary" style="margin-top:24px" onclick="joinSession()">Join Session →</button>
+</div>
+
+<!-- ── OUR SPOTS ──────────────────────────────────────────────────────────── -->
+<div id="screen-spots" class="screen">
+  <div class="screen-header">
+    <div class="back-btn" onclick="showScreen('screen-landing')">←</div>
+    <div><div class="screen-title">Our Spots</div><div class="screen-sub">Places you matched on — rate them after you eat</div></div>
+  </div>
+  <div id="spots-list"></div>
 </div>
 
 <!-- ── SWIPING ─────────────────────────────────────────────────────────────── -->
