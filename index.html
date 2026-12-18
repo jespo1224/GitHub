@@ -1428,6 +1428,8 @@ function loadBatch(batchIdx) {
     stack.appendChild(buildCard(r, batch.length - 1 - ri, batch.length));
   });
   setupDrag();
+  if (S.completeTimer) { clearTimeout(S.completeTimer); S.completeTimer = null; }
+  updateUndoBtn();
 }
 
 function buildCard(r, idx) {
@@ -1471,14 +1473,45 @@ function buildCard(r, idx) {
       <div class="card-cuisine">${esc(r.cuisine)}</div>
       <div class="card-name">${esc(r.name)}</div>
       <div class="card-meta">
-        <div class="card-rating"><span class="star">★</span> ${r.rating}</div>
-        <div class="card-distance">${cardDistance(r)}</div>
-        <div class="card-price">${r.price}</div>
+        <div class="card-rating"><span class="star">★</span> ${esc(r.rating)}${r.reviewCount ? `<span class="card-reviews">(${formatCount(r.reviewCount)})</span>` : ""}</div>
+        <div class="card-distance">${esc(cardDistance(r))}${travelTime(r) ? ` · ${travelTime(r)}` : ""}</div>
+        <div class="card-price">${esc(r.price)}</div>
       </div>
       ${r.address ? `<div class="card-address">${esc(r.address)}</div>` : ""}
+      ${cardTags(r)}
       ${playerDistancePills}
     </div>`;
   return card;
+}
+
+// ── RICHER CARDS ──────────────────────────────────────────────────────────────
+// Review count, a rough travel time, and up to 4 tags from data Google already
+// returns (openNow / outdoorSeating / vegetarian come from netlify/functions/google.js).
+// A tag only shows when Google says it's true, never as a guess.
+function formatCount(n) {
+  n = Number(n) || 0;
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
+}
+
+// Rough guess from this phone's straight-line distance: walking at 3 mph up to
+// 1.5 mi, otherwise driving at ~25 mph plus 2 min to park. Shown with "~".
+function travelTime(r) {
+  if (r.lat == null || r.lng == null || S.userLat == null || S.userLng == null) return "";
+  const mi = milesApart(S.userLat, S.userLng, r.lat, r.lng);
+  if (mi <= 1.5) return `~${Math.max(1, Math.round(mi * 20))} min walk`;
+  return `~${Math.round(mi * 2.4 + 2)} min drive`;
+}
+
+function cardTags(r) {
+  const tags = [];
+  if (r.openNow === true)  tags.push(`<span class="card-tag open">Open now</span>`);
+  if (r.openNow === false) tags.push(`<span class="card-tag closed">Closed now</span>`);
+  if (r.outdoorSeating)    tags.push(`<span class="card-tag">Patio</span>`);
+  if (r.vegetarian)        tags.push(`<span class="card-tag">Vegetarian OK</span>`);
+  if (r.reservable)        tags.push(`<span class="card-tag">Reservations</span>`);
+  if (r.delivery)          tags.push(`<span class="card-tag">Delivery</span>`);
+  if (r.takeout)           tags.push(`<span class="card-tag">Takeout</span>`);
+  return tags.length ? `<div class="card-tags">${tags.slice(0, 4).join("")}</div>` : "";
 }
 
 function updateProgress() {
@@ -1577,8 +1610,11 @@ window.swipe = function(direction) {
 
   S.currentCardIndex++;
   updateProgress();
+  updateUndoBtn();
 
+  const expected = S.currentCardIndex;
   setTimeout(() => {
+    if (S.currentCardIndex !== expected) return;   // undone in the meantime
     const next = getTopCard();
     if (next) {
       next.classList.remove("behind");
@@ -1586,7 +1622,57 @@ window.swipe = function(direction) {
     }
   }, 150);
 
-  if (S.currentCardIndex >= (S.batches[S.currentBatch]?.length || 0)) setTimeout(batchComplete, 400);
+  // After the last card there's a short pause before the round is sent, so a
+  // slip on the last card can still be undone.
+  if (S.currentCardIndex >= (S.batches[S.currentBatch]?.length || 0)) {
+    S.completeTimer = setTimeout(() => { S.completeTimer = null; batchComplete(); }, 900);
+  }
+};
+
+// ── UNDO ───────────────────────────────────────────────────────────────────────
+// Brings back the last card of this round. Works until the round is sent to the
+// group (after that the likes are already counted).
+function updateUndoBtn() {
+  const btn = document.getElementById("btn-undo");
+  if (btn) btn.disabled = !(S.currentCardIndex > 0);
+}
+
+window.undoSwipe = function() {
+  if (S.isDragging || S.currentCardIndex === 0) return;
+  const size = S.batches[S.currentBatch]?.length || 0;
+  if (S.currentCardIndex >= size) {
+    if (!S.completeTimer) return;                 // round already sent
+    clearTimeout(S.completeTimer);
+    S.completeTimer = null;
+  }
+  // The card that had moved to the top goes back behind
+  document.getElementById(`card-${S.currentCardIndex}`)?.classList.add("behind");
+  document.getElementById(`dot-${S.currentCardIndex}`)?.classList.remove("current");
+
+  S.currentCardIndex--;
+  const idx       = S.currentCardIndex;
+  const globalIdx = S.currentBatch * 5 + idx;
+  const last      = S.batchDecisions.pop();
+  if (last === "like") {
+    const i = S.myLikes.lastIndexOf(globalIdx);
+    if (i >= 0) S.myLikes.splice(i, 1);
+    S.totalLiked--; S.batchLiked--;
+  } else {
+    S.totalPassed--; S.batchPassed--;
+  }
+
+  const card = document.getElementById(`card-${idx}`);
+  if (card) {
+    card.style.transition = "transform 0.3s ease, opacity 0.3s ease";
+    card.classList.remove("swiping-right", "swiping-left", "behind");
+    card.style.transform = "";
+    document.getElementById(`overlay-like-${idx}`).style.opacity = 0;
+    document.getElementById(`overlay-nope-${idx}`).style.opacity = 0;
+  }
+  const dot = document.getElementById(`dot-${idx}`);
+  if (dot) { dot.classList.remove("liked", "disliked"); dot.classList.add("current"); }
+  updateProgress();
+  updateUndoBtn();
 };
 
 async function batchComplete() {
@@ -2254,7 +2340,7 @@ checkRejoin();
   .batch-indicator{font-family:'Plus Jakarta Sans',sans-serif;font-size:13px;font-weight:700;color:var(--accent);background:rgba(255,107,53,.1);padding:4px 10px;border-radius:20px}
   .progress-bar-wrap{height:3px;background:var(--border);border-radius:2px;margin-bottom:20px}
   .progress-bar-fill{height:100%;background:var(--accent);border-radius:2px;transition:width .4s ease}
-  .card-stack{position:relative;height:390px;margin-bottom:20px}
+  .card-stack{position:relative;height:420px;margin-bottom:20px}
   .restaurant-card{position:absolute;inset:0;background:var(--card);border-radius:var(--radius);overflow:hidden;border:1.5px solid var(--border);transition:transform .3s ease,opacity .3s ease;cursor:grab;user-select:none;-webkit-user-select:none}
   .restaurant-card.behind{transform:scale(.96) translateY(8px);opacity:.5;pointer-events:none}
   .restaurant-card.swiping-right{transform:translateX(120%) rotate(12deg) !important;opacity:0}
@@ -2281,6 +2367,13 @@ checkRejoin();
   .action-btn:active{transform:scale(.92)}
   .btn-nope{background:rgba(239,35,60,.15);border:2px solid rgba(239,35,60,.4);color:var(--red)}
   .btn-like{background:rgba(6,214,160,.15);border:2px solid rgba(6,214,160,.4);color:var(--green)}
+  .btn-undo{width:48px;height:48px;align-self:center;font-size:20px;background:var(--surface);border:1.5px solid var(--border);color:var(--accent2)}
+  .btn-undo:disabled{opacity:.3;cursor:default}
+  .card-reviews{color:var(--muted);font-size:12px;margin-left:3px}
+  .card-tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .card-tag{font-family:'Inter',sans-serif;font-size:11px;padding:3px 9px;border-radius:20px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:var(--text)}
+  .card-tag.open{color:var(--green);border-color:rgba(6,214,160,.45)}
+  .card-tag.closed{color:var(--red);border-color:rgba(239,35,60,.45)}
   .batch-dots{display:flex;gap:8px;justify-content:center}
   .batch-dot{width:8px;height:8px;border-radius:50%;background:var(--border);transition:all .3s}
   .batch-dot.liked{background:var(--green)}
@@ -2581,6 +2674,7 @@ checkRejoin();
         <path d="M5 5L19 19M19 5L5 19" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
       </svg>
     </button>
+    <button class="action-btn btn-undo" id="btn-undo" onclick="undoSwipe()" aria-label="Undo last swipe" title="Undo last swipe" disabled>↩</button>
     <button class="action-btn btn-like" onclick="swipe('right')" aria-label="Like">
       <svg width="26" height="24" viewBox="0 0 26 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
         <path d="M13 22.5C13 22.5 1.5 15 1.5 7.5C1.5 4.46243 3.96243 2 7 2C9.20914 2 11.1264 3.27483 12 5.11803C12.8736 3.27483 14.7909 2 17 2C20.0376 2 22.5 4.46243 22.5 7.5C22.5 15 13 22.5 13 22.5Z"/>
