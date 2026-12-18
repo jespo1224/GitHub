@@ -140,6 +140,139 @@ function updateSpotsBadge() {
   el.textContent = n ? `⭐ Our Spots (${n} to rate)` : "⭐ Our Spots";
 }
 
+// ── REMEMBER ME + REJOIN AFTER A REFRESH ─────────────────────────────────────
+// gm_name   : the last name typed, pre-filled next time (this phone only).
+// gm_active : the session this phone is in, so a refresh or a closed tab can
+//             rejoin it. Firebase anonymous sign-in keeps the same user ID
+//             across refreshes, so the player's own doc is still theirs.
+// Nothing new is written to Firestore by this feature; it only reads.
+const NAME_KEY = "gm_name", ACTIVE_KEY = "gm_active";
+const REJOIN_MAX_AGE_MS = 3 * 60 * 60 * 1000;   // offer to rejoin for 3 hours
+
+function rememberName(name) { try { if (name) localStorage.setItem(NAME_KEY, name); } catch {} }
+function rememberedName()   { try { return localStorage.getItem(NAME_KEY) || ""; } catch { return ""; } }
+function saveActive()  { try { localStorage.setItem(ACTIVE_KEY, JSON.stringify({ code: S.sessionCode, name: S.userName, at: Date.now() })); } catch {} }
+function clearActive() { try { localStorage.removeItem(ACTIVE_KEY); } catch {} renderRejoinBanner(null); }
+function loadActive() {
+  try {
+    const a = JSON.parse(localStorage.getItem(ACTIVE_KEY) || "null");
+    if (a && a.code && Date.now() - a.at < REJOIN_MAX_AGE_MS) return a;
+  } catch {}
+  return null;
+}
+
+function prefillNames() {
+  const n = rememberedName(); if (!n) return;
+  for (const id of ["setup-name", "join-name"]) {
+    const el = document.getElementById(id);
+    if (el && !el.value) el.value = n;
+  }
+}
+
+// Shows (or hides, when a is null) the "Welcome back" card on the Landing and Join screens.
+function renderRejoinBanner(a) {
+  document.querySelectorAll(".rejoin-card").forEach(el => {
+    if (!a) { el.style.display = "none"; el.innerHTML = ""; return; }
+    el.innerHTML = `
+      <div class="rejoin-msg">👋 Welcome back${a.name ? ", " + esc(a.name) : ""}! Session <b>${esc(a.code)}</b> is still going.</div>
+      <button class="btn-primary rejoin-btn" onclick="rejoinSession()">Rejoin session ${esc(a.code)} →</button>
+      <button class="rejoin-dismiss" onclick="forgetSession()">No thanks</button>`;
+    el.style.display = "block";
+  });
+}
+window.forgetSession = () => clearActive();
+
+// On page open: if this phone was in a session, check it still exists and we
+// are still a member of it before offering to rejoin.
+async function checkRejoin() {
+  const a = loadActive();
+  if (!a) { clearActive(); return; }
+  const user = await waitForAuth();
+  if (!user) return;
+  try {
+    const [sSnap, pSnap] = await Promise.all([getDoc(sessionRef(a.code)), getDoc(playerRef(a.code, user.uid))]);
+    if (!sSnap.exists() || !pSnap.exists() || pSnap.data().declined) { clearActive(); return; }
+    if (!S.sessionCode) renderRejoinBanner(a);    // don't offer it if they already started something else
+  } catch (e) { console.warn("[rejoin] check failed:", e?.code || e?.message); }
+}
+
+// Puts this phone back where it was: lobby, mid-round, waiting, or the match.
+window.rejoinSession = async () => {
+  const a = loadActive();
+  if (!a) { renderRejoinBanner(null); return; }
+  showLoadingOverlay(true, "Rejoining…");
+  const authUser = await waitForAuth();
+  if (authUser) { S.playerId = authUser.uid; PLAYER_ID = authUser.uid; sessionStorage.setItem("gm_pid", authUser.uid); }
+  try {
+    const code = a.code;
+    const [sSnap, pSnap, playersSnap] = await Promise.all([
+      getDoc(sessionRef(code)), getDoc(playerRef(code, S.playerId)), getDocs(playersCol(code)),
+    ]);
+    if (!sSnap.exists() || !pSnap.exists()) {
+      showLoadingOverlay(false); clearActive();
+      showToast("That session has ended — start or join a new one");
+      return;
+    }
+    const data = sSnap.data(), me = pSnap.data();
+    S.sessionCode    = code;
+    S.isHost         = data.hostPlayerId === S.playerId;
+    S.userName       = me.name;
+    S.userLat        = me.lat;
+    S.userLng        = me.lng;
+    S.radius         = data.radius   || 1;
+    S.cuisine        = data.cuisine  || "";
+    S.price          = data.price    || 0;
+    S.maxPlayers     = data.maxPlayers     || 8;
+    S.matchThreshold = data.matchThreshold || S.matchThreshold;
+    S.searchLat      = data.searchLat;
+    S.searchLng      = data.searchLng;
+    S.milesApart     = data.milesApart ?? 0;
+    S.players        = {};
+    playersSnap.forEach(d => { S.players[d.id] = { id: d.id, ...d.data() }; });
+    populateLobbyUI(S.isHost);
+    renderRejoinBanner(null);
+    saveActive();
+
+    if (data.status !== "lobby" && data.restaurantList?.length) {
+      S.restaurants     = data.restaurantList;
+      S.batches         = makeBatches(S.restaurants);
+      S.listVersion     = data.listVersion || 1;
+      S.batchGeneration = data.batchGeneration || 0;
+      S.swiping         = true;
+      const cur = data.currentBatch || 0;
+      if (data.status === "matched") {
+        S.currentBatch = cur;            // the listener shows the match screen
+      } else if ((data.donePlayerIds || []).includes(S.playerId)) {
+        // Already finished this round: go back to waiting with the same likes
+        S.currentBatch      = cur;
+        S.myLikes           = me.likes || [];
+        const size          = S.batches[cur]?.length || 0;
+        S.batchLiked        = S.myLikes.filter(i => i >= cur * 5 && i < cur * 5 + size).length;
+        S.batchPassed       = size - S.batchLiked;
+        S.waitingForPartner = true;
+        document.getElementById("tally-liked").textContent    = S.batchLiked;
+        document.getElementById("tally-disliked").textContent = S.batchPassed;
+        showScreen("screen-waiting");
+      } else {
+        // Mid-round: keep likes from earlier rounds, redo this round
+        S.myLikes = (me.likes || []).filter(i => i < cur * 5);
+        loadBatch(cur);
+        showScreen("screen-swipe");
+      }
+    } else {
+      showScreen("screen-lobby");
+      renderLobbyPlayerList();
+    }
+    listenSession();
+    showLoadingOverlay(false);
+    showToast("✅ You're back in!");
+  } catch (e) {
+    showLoadingOverlay(false);
+    showToast(`❌ Couldn't rejoin: ${e?.code || e?.message || "unknown error"}`, 6000);
+    console.error("[rejoin]", e);
+  }
+};
+
 // ── GEOGRAPHIC HELPERS ────────────────────────────────────────────────────────
 // Generalised centroid — handles N ≥ 1 locations via 3D vector averaging.
 // N=2 is mathematically identical to the previous midpoint() function.
@@ -753,6 +886,8 @@ window.createSession = async () => {
     populateLobbyUI(true);
     listenSession();
     showScreen("screen-lobby");
+    rememberName(name === "Host" ? "" : name);
+    saveActive();
   } catch(e) {
     const detail = e?.code || e?.message || "unknown error";
     showToast(`❌ Firebase error: ${detail}`, 7000);
@@ -930,6 +1065,8 @@ window.joinSession = async () => {
     populateLobbyUI(false);
     listenSession();
     showScreen("screen-lobby");
+    rememberName(name === "Guest" ? "" : name);
+    saveActive();
   } catch(e) {
     const detail = e?.code || e?.message || "unknown error";
     showToast(`❌ Firebase error: ${detail}`, 7000);
@@ -1073,6 +1210,7 @@ window.leaveLobby = () => {
   if (S.isHost && guestCount > 0) {
     if (!confirm(`Leaving will end the session for all ${guestCount + 1} members. Go back?`)) return;
   }
+  clearActive();
   S.unsubscribeFns.forEach(fn => fn());
   S.unsubscribeFns = [];
   // Restore setup form values so the host doesn't lose their choices
@@ -1774,6 +1912,8 @@ window.switchTab = function(tab) {
 
 window.resetApp = () => {
   S.unsubscribeFns.forEach(fn => fn());
+  clearActive();
+  prefillNames();
   S = {
     sessionCode: null, playerId: PLAYER_ID, isHost: false,
     userName: null,
@@ -1844,7 +1984,9 @@ function showBanner(msg) {
   el.style.display = "flex";
 }
 
+prefillNames();
 handleLaunchLink();
+checkRejoin();
 </script>
 
 <style>
@@ -1878,6 +2020,11 @@ handleLaunchLink();
   .logo-text span{color:var(--accent)}
   .tagline{color:var(--muted);font-size:16px;margin-top:8px;font-weight:300}
   .landing-mid{width:100%}
+  .rejoin-card{background:rgba(255,209,102,.08);border:1.5px solid rgba(255,209,102,.45);border-radius:16px;padding:14px 16px;margin-top:28px;text-align:center}
+  .rejoin-msg{color:var(--accent2);font-size:14px;line-height:1.5;margin-bottom:12px}
+  .rejoin-msg b{color:var(--text)}
+  .rejoin-btn{padding:14px 20px;font-size:16px}
+  .rejoin-dismiss{background:none;border:none;color:var(--muted);font-size:13px;margin-top:8px;cursor:pointer;text-decoration:underline}
   .role-buttons{display:flex;flex-direction:column;gap:12px;width:100%;margin-top:40px}
 
   .btn-primary{background:var(--accent);color:white;border:none;border-radius:14px;padding:18px 24px;font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:700;cursor:pointer;transition:transform .15s,opacity .15s;width:100%}
@@ -2093,6 +2240,7 @@ handleLaunchLink();
     <div class="tagline">Stop debating. Start eating.</div>
   </div>
   <div class="landing-mid">
+    <div class="rejoin-card" style="display:none"></div>
     <div class="role-buttons">
       <button class="btn-primary" onclick="showScreen('screen-setup')">🔥 Start a Session</button>
       <button class="btn-secondary" onclick="showScreen('screen-join')">👫 Join a Session</button>
@@ -2237,6 +2385,7 @@ handleLaunchLink();
     <div class="back-btn" onclick="showScreen('screen-landing')">←</div>
     <div><div class="screen-title">Join Session</div><div class="screen-sub">Enter the code from your host</div></div>
   </div>
+  <div class="rejoin-card" style="display:none;margin-top:16px"></div>
   <div class="form-group">
     <div class="form-label">Your Name</div>
     <input class="form-input" id="join-name" type="text" maxlength="20" placeholder="e.g. Jordan" />
