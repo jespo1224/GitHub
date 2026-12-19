@@ -111,6 +111,180 @@ let S = {
   matchedRestaurant: null,          // stored for share functionality
 };
 
+// ── SAFETY: escape text before putting it in HTML ────────────────────────────
+// Names typed by other players (and text from Google) must never be treated as HTML.
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+
+// ── OUR SPOTS: saved matches + after-dinner ratings ──────────────────────────
+// Each phone remembers the matches it was part of (localStorage). A rating is also
+// written to that player's own doc in the old session, so the whole group can see it.
+const HISTORY_KEY = "gm_history";
+function loadHistory() { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch { return []; } }
+function saveHistory(h) { try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(0, 50))); } catch {} }
+function recordMatchInHistory(r, names) {
+  if (!S.sessionCode || !r) return;
+  const h = loadHistory();
+  const old = h.find(x => x.code === S.sessionCode);
+  if (old) {
+    if (old.name === r.name) return;                        // already saved
+    // The group switched to the runner-up: replace the saved pick
+    Object.assign(old, { name: r.name, cuisine: r.cuisine || "", address: r.address || "",
+      emoji: r.emoji || "🍽", names: names || [], myRating: null });
+    saveHistory(h);
+    return;
+  }
+  h.unshift({
+    code: S.sessionCode, pid: S.playerId, name: r.name, cuisine: r.cuisine || "",
+    address: r.address || "", emoji: r.emoji || "🍽", date: Date.now(),
+    names: names || [], myName: S.userName || "", myRating: null,
+  });
+  saveHistory(h);
+}
+function iLikedIt(entry) { return !entry.names.length || entry.names.includes(entry.myName); }
+function updateSpotsBadge() {
+  const el = document.getElementById("spots-badge"); if (!el) return;
+  const n = loadHistory().filter(x => x.myRating == null && iLikedIt(x)).length;
+  el.textContent = n ? `⭐ Our Spots (${n} to rate)` : "⭐ Our Spots";
+}
+
+// ── REMEMBER ME + REJOIN AFTER A REFRESH ─────────────────────────────────────
+// gm_name   : the last name typed, pre-filled next time (this phone only).
+// gm_active : the session this phone is in, so a refresh or a closed tab can
+//             rejoin it. Firebase anonymous sign-in keeps the same user ID
+//             across refreshes, so the player's own doc is still theirs.
+// Nothing new is written to Firestore by this feature; it only reads.
+const NAME_KEY = "gm_name", ACTIVE_KEY = "gm_active";
+const REJOIN_MAX_AGE_MS = 3 * 60 * 60 * 1000;   // offer to rejoin for 3 hours
+
+function rememberName(name) { try { if (name) localStorage.setItem(NAME_KEY, name); } catch {} }
+function rememberedName()   { try { return localStorage.getItem(NAME_KEY) || ""; } catch { return ""; } }
+function saveActive()  { try { localStorage.setItem(ACTIVE_KEY, JSON.stringify({ code: S.sessionCode, name: S.userName, at: Date.now() })); } catch {} }
+function clearActive() { try { localStorage.removeItem(ACTIVE_KEY); } catch {} renderRejoinBanner(null); }
+function loadActive() {
+  try {
+    const a = JSON.parse(localStorage.getItem(ACTIVE_KEY) || "null");
+    if (a && a.code && Date.now() - a.at < REJOIN_MAX_AGE_MS) return a;
+  } catch {}
+  return null;
+}
+
+function prefillNames() {
+  const n = rememberedName(); if (!n) return;
+  for (const id of ["setup-name", "join-name"]) {
+    const el = document.getElementById(id);
+    if (el && !el.value) el.value = n;
+  }
+}
+
+// Shows (or hides, when a is null) the "Welcome back" card on the Landing and Join screens.
+function renderRejoinBanner(a) {
+  document.querySelectorAll(".rejoin-card").forEach(el => {
+    if (!a) { el.style.display = "none"; el.innerHTML = ""; return; }
+    el.innerHTML = `
+      <div class="rejoin-msg">👋 Welcome back${a.name ? ", " + esc(a.name) : ""}! Session <b>${esc(a.code)}</b> is still going.</div>
+      <button class="btn-primary rejoin-btn" onclick="rejoinSession()">Rejoin session ${esc(a.code)} →</button>
+      <button class="rejoin-dismiss" onclick="forgetSession()">No thanks</button>`;
+    el.style.display = "block";
+  });
+}
+window.forgetSession = () => clearActive();
+
+// On page open: if this phone was in a session, check it still exists and we
+// are still a member of it before offering to rejoin.
+async function checkRejoin() {
+  const a = loadActive();
+  if (!a) { clearActive(); return; }
+  const user = await waitForAuth();
+  if (!user) return;
+  try {
+    const [sSnap, pSnap] = await Promise.all([getDoc(sessionRef(a.code)), getDoc(playerRef(a.code, user.uid))]);
+    if (!sSnap.exists() || !pSnap.exists() || pSnap.data().declined) { clearActive(); return; }
+    if (!S.sessionCode) renderRejoinBanner(a);    // don't offer it if they already started something else
+  } catch (e) { console.warn("[rejoin] check failed:", e?.code || e?.message); }
+}
+
+// Puts this phone back where it was: lobby, mid-round, waiting, or the match.
+window.rejoinSession = async () => {
+  const a = loadActive();
+  if (!a) { renderRejoinBanner(null); return; }
+  showLoadingOverlay(true, "Rejoining…");
+  const authUser = await waitForAuth();
+  if (authUser) { S.playerId = authUser.uid; PLAYER_ID = authUser.uid; sessionStorage.setItem("gm_pid", authUser.uid); }
+  try {
+    const code = a.code;
+    const [sSnap, pSnap, playersSnap] = await Promise.all([
+      getDoc(sessionRef(code)), getDoc(playerRef(code, S.playerId)), getDocs(playersCol(code)),
+    ]);
+    if (!sSnap.exists() || !pSnap.exists()) {
+      showLoadingOverlay(false); clearActive();
+      showToast("That session has ended — start or join a new one");
+      return;
+    }
+    const data = sSnap.data(), me = pSnap.data();
+    S.sessionCode    = code;
+    S.isHost         = data.hostPlayerId === S.playerId;
+    S.userName       = me.name;
+    S.userLat        = me.lat;
+    S.userLng        = me.lng;
+    S.radius         = data.radius   || 1;
+    S.cuisine        = data.cuisine  || "";
+    S.price          = data.price    || 0;
+    S.maxPlayers     = data.maxPlayers     || 8;
+    S.matchThreshold = data.matchThreshold || S.matchThreshold;
+    S.searchLat      = data.searchLat;
+    S.searchLng      = data.searchLng;
+    S.milesApart     = data.milesApart ?? 0;
+    S.players        = {};
+    playersSnap.forEach(d => { const p = d.data(); if (!p.pending && !p.declined) S.players[d.id] = { id: d.id, ...p }; });
+    populateLobbyUI(S.isHost);
+    renderRejoinBanner(null);
+    saveActive();
+
+    if (me.pending) {
+      // Asked to join mid-game and the host hasn't answered yet
+      S.lateJoinPending = true;
+      showScreen("screen-late-wait");
+    } else if (data.status !== "lobby" && data.restaurantList?.length) {
+      S.restaurants     = data.restaurantList;
+      S.batches         = makeBatches(S.restaurants);
+      S.listVersion     = data.listVersion || 1;
+      S.batchGeneration = data.batchGeneration || 0;
+      S.swiping         = true;
+      const cur = data.currentBatch || 0;
+      if (data.status === "matched") {
+        S.currentBatch = cur;            // the listener shows the match screen
+      } else if ((data.donePlayerIds || []).includes(S.playerId)) {
+        // Already finished this round: go back to waiting with the same likes
+        S.currentBatch      = cur;
+        S.myLikes           = me.likes || [];
+        const size          = S.batches[cur]?.length || 0;
+        S.batchLiked        = S.myLikes.filter(i => i >= cur * 5 && i < cur * 5 + size).length;
+        S.batchPassed       = size - S.batchLiked;
+        S.waitingForPartner = true;
+        document.getElementById("tally-liked").textContent    = S.batchLiked;
+        document.getElementById("tally-disliked").textContent = S.batchPassed;
+        showScreen("screen-waiting");
+      } else {
+        // Mid-round: keep likes from earlier rounds, redo this round
+        S.myLikes = (me.likes || []).filter(i => i < cur * 5);
+        loadBatch(cur);
+        showScreen("screen-swipe");
+      }
+    } else {
+      showScreen("screen-lobby");
+      renderLobbyPlayerList();
+    }
+    listenSession();
+    showLoadingOverlay(false);
+    showToast("✅ You're back in!");
+  } catch (e) {
+    showLoadingOverlay(false);
+    showToast(`❌ Couldn't rejoin: ${e?.code || e?.message || "unknown error"}`, 6000);
+    console.error("[rejoin]", e);
+  }
+};
+
 // ── GEOGRAPHIC HELPERS ────────────────────────────────────────────────────────
 // Generalised centroid — handles N ≥ 1 locations via 3D vector averaging.
 // N=2 is mathematically identical to the previous midpoint() function.
@@ -273,7 +447,8 @@ async function createSessionDoc(code) {
 }
 
 // Creates or updates a player document in the session's players subcollection.
-async function createPlayerDoc(code, pid, name, lat, lng) {
+// extra: optional fields, e.g. { pending: true } for a late joiner (see LATE JOINERS).
+async function createPlayerDoc(code, pid, name, lat, lng, extra = {}) {
   await setDoc(playerRef(code, pid), {
     name,
     lat,
@@ -282,17 +457,30 @@ async function createPlayerDoc(code, pid, name, lat, lng) {
     batch:    0,
     done:     false,
     joinedAt: serverTimestamp(),
+    ...extra,
   });
 }
 
 // Validates the session before a player joins; returns session data or false.
+// A session that is already swiping can still be joined: the player is added
+// as "pending" and the host lets them in (see LATE JOINERS).
+// alreadyMember is set when this phone is already in the session (e.g. they
+// typed the code again after a refresh) so the caller can rejoin instead.
 async function joinSessionDoc(code) {
   const snap = await getDoc(sessionRef(code));
   if (!snap.exists()) { showToast("❌ Session not found"); return false; }
   const data = snap.data();
-  if (data.status !== "lobby") { showToast("❌ This session has already started"); return false; }
+  if (data.status === "matched") { showToast("❌ This group already picked a place"); return false; }
+  if (data.status !== "lobby" && data.status !== "swiping") { showToast("❌ This session has already started"); return false; }
   const playersSnap = await getDocs(playersCol(code));
-  if (playersSnap.size >= data.maxPlayers) { showToast("❌ Session is full (max 8 members)"); return false; }
+  let members = 0, alreadyMember = false;
+  playersSnap.forEach(d => {
+    if (d.data().declined) return;
+    members++;
+    if (d.id === S.playerId) alreadyMember = true;
+  });
+  if (alreadyMember) return { ...data, alreadyMember };
+  if (members >= data.maxPlayers) { showToast("❌ Session is full (max 8 members)"); return false; }
   return data;
 }
 
@@ -339,15 +527,25 @@ async function advanceBatch(newBatch, newRadius, restaurantList) {
   console.log(`[advanceBatch] → batch ${newBatch} gen ${S.batchGeneration}`);
 }
 
-async function writeMatch(idx, likedByNames) {
-  await withTimeout(
-    updateDoc(sessionRef(S.sessionCode), {
-      status:         "matched",
-      matchedIndex:   idx,
-      matchedByNames: likedByNames || [],
-    }),
-    10000, "writeMatch"
-  );
+// runnerUp (optional): { index, names } — the next most-liked place, offered on
+// the match screen. If saving it is refused, the match is saved without it.
+async function writeMatch(idx, likedByNames, runnerUp) {
+  const base = {
+    status:         "matched",
+    matchedIndex:   idx,
+    matchedByNames: likedByNames || [],
+  };
+  if (runnerUp) {
+    try {
+      await withTimeout(updateDoc(sessionRef(S.sessionCode), {
+        ...base, runnerUpIndex: runnerUp.index, runnerUpNames: runnerUp.names,
+      }), 10000, "writeMatch");
+      return;
+    } catch (e) {
+      console.warn("[writeMatch] saving runner-up failed, saving match only:", e?.code || e?.message);
+    }
+  }
+  await withTimeout(updateDoc(sessionRef(S.sessionCode), base), 10000, "writeMatch");
 }
 
 // Soft reset — preserves all player subcollection docs; clears only session-level
@@ -397,6 +595,18 @@ function listenSession() {
   const rootUnsub = onSnapshot(sessionRef(S.sessionCode), async snap => {
     if (!snap.exists()) return;
     const data = snap.data();
+    S.lastRoot = data;   // late joiners load the current round from this once let in
+
+    // Waiting for the host to let us in: only react if the group finishes
+    if (S.lateJoinPending) {
+      if (data.status === "matched" && data.matchedIndex != null && data.restaurantList) {
+        S.lateJoinPending = false;
+        S.restaurants = data.restaurantList;
+        S.shownMatchIndex = data.matchedIndex;
+        await showMatch(S.restaurants[data.matchedIndex], data.matchedByNames || []);
+      }
+      return;
+    }
 
     // Return all devices to lobby on soft reset
     if (data.status === "lobby" && S.swiping) {
@@ -423,6 +633,7 @@ function listenSession() {
       S.matchThreshold = data.matchThreshold || S.matchThreshold;
       S.restaurants    = data.restaurantList;
       S.batches        = makeBatches(S.restaurants);
+      S.myLikes        = [];   // likes are positions in the list, so a new list starts empty
       S.batchGeneration = data.batchGeneration || 0;
       showLoadingOverlay(false);
       loadBatch(data.currentBatch || 0);
@@ -431,8 +642,12 @@ function listenSession() {
       return;
     }
 
-    // Match: fire on all devices
+    // Match: fire on all devices (again only if the pick changed, e.g. runner-up switch)
     if (data.status === "matched" && data.matchedIndex != null) {
+      S.runnerUp = data.runnerUpIndex != null && S.restaurants[data.runnerUpIndex]
+        ? { index: data.runnerUpIndex, names: data.runnerUpNames || [] } : null;
+      if (S.shownMatchIndex === data.matchedIndex) { renderRunnerUp(); return; }
+      S.shownMatchIndex = data.matchedIndex;
       await showMatch(S.restaurants[data.matchedIndex], data.matchedByNames || []);
       return;
     }
@@ -470,14 +685,26 @@ function listenSession() {
 
   // ── Listener 2: Players subcollection ──────────────────────────────────────
   // Keeps S.players in sync for both lobby rendering and done-count checks.
+  // Pending (asked to join mid-game) and declined players are kept out of
+  // S.players so they never count toward "everyone is done" or the match vote.
   const playersUnsub = onSnapshot(playersCol(S.sessionCode), snap => {
     const activeIds = new Set();
+    const pending = {};
+    let me = null;
     snap.forEach(docSnap => {
-      S.players[docSnap.id] = { id: docSnap.id, ...docSnap.data() };
+      const p = { id: docSnap.id, ...docSnap.data() };
+      if (p.id === S.playerId) me = p;
+      if (p.declined) return;
+      if (p.pending) { pending[p.id] = p; return; }
+      S.players[docSnap.id] = p;
       activeIds.add(docSnap.id);
     });
     // Remove departed players
     Object.keys(S.players).forEach(pid => { if (!activeIds.has(pid)) delete S.players[pid]; });
+    S.pendingPlayers = pending;
+
+    if (S.isHost) renderJoinRequests();
+    if (S.lateJoinPending && me) onMyLateJoinAnswer(me);
 
     // Re-render lobby if currently visible
     if (document.getElementById("screen-lobby")?.classList.contains("active")) {
@@ -494,7 +721,7 @@ async function checkForMatch() {
   // listener timing — prevents stale data from causing a missed or false match.
   const playersSnap = await getDocs(playersCol(S.sessionCode));
   const players = [];
-  playersSnap.forEach(d => players.push({ id: d.id, ...d.data() }));
+  playersSnap.forEach(d => { const p = d.data(); if (!p.pending && !p.declined) players.push({ id: d.id, ...p }); });
 
   const batchStart = S.currentBatch * 5;
   const batchEnd   = Math.min(batchStart + 5, S.restaurants.length);
@@ -506,7 +733,14 @@ async function checkForMatch() {
     console.log(`[match] index ${i} (${S.restaurants[i]?.name}) → ${likers.length} like(s)`);
     if (likers.length >= S.matchThreshold) {
       console.log(`[match] ✓ Match at index ${i} — liked by: ${likers.map(p=>p.name).join(", ")}`);
-      await writeMatch(i, likers.map(p => p.name));
+      // Runner-up: the most-liked other place seen so far in this list (needs ≥ 1 like)
+      let runnerUp = null, best = 0;
+      for (let j = 0; j < batchEnd; j++) {
+        if (j === i) continue;
+        const who = players.filter(p => (p.likes || []).includes(j));
+        if (who.length > best) { best = who.length; runnerUp = { index: j, names: who.map(p => p.name) }; }
+      }
+      await writeMatch(i, likers.map(p => p.name), runnerUp);
       return;
     }
   }
@@ -536,6 +770,7 @@ async function checkForMatch() {
 
     S.restaurants = fresh;
     S.batches     = makeBatches(S.restaurants);
+    S.myLikes     = [];   // old likes point at positions in the old list
     showRadiusNotice(oldRadius, newRadius);
     await advanceBatch(0, newRadius, S.restaurants);
     // Host loads batch 0 of new list directly — listener handles non-hosts
@@ -600,8 +835,68 @@ function cardDistance(r) {
 function showScreen(id) {
   document.querySelectorAll(".screen").forEach(s => s.classList.remove("active"));
   document.getElementById(id).classList.add("active");
+  if (id === "screen-landing") updateSpotsBadge();
 }
 window.showScreen = showScreen;
+
+// ── OUR SPOTS SCREEN ──────────────────────────────────────────────────────────
+window.openSpots = () => { showScreen("screen-spots"); renderSpots(); };
+
+window.rateSpot = async (code, stars) => {
+  const h = loadHistory(); const e = h.find(x => x.code === code); if (!e) return;
+  e.myRating = stars; saveHistory(h);
+  renderSpots();
+  try {
+    await withTimeout(updateDoc(playerRef(code, e.pid), { rating: stars, ratedAt: Date.now() }), 8000, "save rating");
+    showToast("Thanks! Your group can see your rating.");
+  } catch (err) {
+    showToast("Saved on this phone. Couldn't share it with the group yet.", 4000);
+    console.warn("[rateSpot]", err?.code || err?.message);
+  }
+  renderSpots();
+};
+
+async function groupRatingsLine(entry) {
+  try {
+    const snap = await getDocs(playersCol(entry.code));
+    const rated = [], waiting = [];
+    snap.forEach(d => {
+      const p = d.data();
+      if (entry.names.length && !entry.names.includes(p.name)) return;   // only people who liked it
+      (p.rating != null ? rated : waiting).push(p);
+    });
+    if (!rated.length && !waiting.length) return "";
+    const avg = rated.length ? (rated.reduce((a, p) => a + p.rating, 0) / rated.length).toFixed(1) : null;
+    const parts = rated.map(p => `${esc(p.name)} ${"★".repeat(p.rating)}`);
+    const wait  = waiting.length ? ` · waiting on ${waiting.map(p => esc(p.name)).join(", ")}` : "";
+    return (avg ? `Group average <b>${avg}★</b> — ` : "") + parts.join(" · ") + wait;
+  } catch { return ""; }
+}
+
+async function renderSpots() {
+  const el = document.getElementById("spots-list"); if (!el) return;
+  const h = loadHistory();
+  if (!h.length) { el.innerHTML = `<div class="spots-empty">No spots yet.<br>Once your group matches on a restaurant, it shows up here so you can rate it after you eat.</div>`; return; }
+  el.innerHTML = h.map(e => {
+    const date = new Date(e.date).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const withWho = e.names.length ? `With ${e.names.map(esc).join(", ")}` : "";
+    const stars = iLikedIt(e)
+      ? `<div class="spot-stars">${[1,2,3,4,5].map(n =>
+          `<button class="star-btn${e.myRating >= n ? " on" : ""}" aria-label="${n} star${n>1?"s":""}" onclick="rateSpot('${esc(e.code)}',${n})">★</button>`).join("")}
+          <span class="spot-stars-label">${e.myRating ? "Your rating" : "How was it? Tap to rate"}</span></div>`
+      : `<div class="spot-note">You didn't vote for this one, so only the others rate it.</div>`;
+    return `<div class="spot-card">
+      <div class="spot-top"><span class="spot-emoji">${esc(e.emoji)}</span>
+        <div><div class="spot-name">${esc(e.name)}</div>
+        <div class="spot-sub">${esc(e.cuisine)} · ${date}${withWho ? " · " + withWho : ""}</div></div></div>
+      ${stars}
+      <div class="spot-group" id="spot-group-${esc(e.code)}"></div>
+    </div>`;
+  }).join("");
+  for (const e of h) {
+    groupRatingsLine(e).then(html => { const g = document.getElementById(`spot-group-${e.code}`); if (g) g.innerHTML = html; });
+  }
+}
 
 
 // ── SETUP ──────────────────────────────────────────────────────────────────────
@@ -651,11 +946,19 @@ window.createSession = async () => {
   S.userLng = loc.lng;
 
   try {
+    // Never overwrite an existing session: pick a new code until it is unused.
+    for (let i = 0; i < 25; i++) {
+      const taken = await getDoc(sessionRef(S.sessionCode));
+      if (!taken.exists()) break;
+      S.sessionCode = String(Math.floor(1000 + Math.random() * 9000));
+    }
     await createSessionDoc(S.sessionCode);
     await createPlayerDoc(S.sessionCode, S.playerId, S.userName, S.userLat, S.userLng);
     populateLobbyUI(true);
     listenSession();
     showScreen("screen-lobby");
+    rememberName(name === "Host" ? "" : name);
+    saveActive();
   } catch(e) {
     const detail = e?.code || e?.message || "unknown error";
     showToast(`❌ Firebase error: ${detail}`, 7000);
@@ -732,6 +1035,7 @@ window.startMatching = async () => {
 
   S.restaurants = raw;
   S.batches     = makeBatches(S.restaurants);
+  S.myLikes     = [];   // fresh list → fresh likes (matters after "Start Matching" is pressed again)
   S.listVersion = 1;
 
   // Reset all player docs and publish the restaurant list.
@@ -824,12 +1128,27 @@ window.joinSession = async () => {
     const data = await joinSessionDoc(code);
     if (!data) return;
 
+    if (data.alreadyMember) {          // this phone is already in that session
+      rememberName(name === "Guest" ? "" : name);
+      saveActive();
+      return rejoinSession();
+    }
+
     S.radius      = data.radius      || 1;
     S.cuisine     = data.cuisine     || "";
     S.price       = data.price       || 0;
 
-    await createPlayerDoc(code, S.playerId, S.userName, S.userLat, S.userLng);
+    const late = data.status === "swiping";
+    await createPlayerDoc(code, S.playerId, S.userName, S.userLat, S.userLng, late ? { pending: true } : {});
     populateLobbyUI(false);
+    rememberName(name === "Guest" ? "" : name);
+    saveActive();
+    if (late) {
+      S.lateJoinPending = true;
+      listenSession();
+      showScreen("screen-late-wait");
+      return;
+    }
     listenSession();
     showScreen("screen-lobby");
   } catch(e) {
@@ -838,6 +1157,168 @@ window.joinSession = async () => {
     console.error("[joinSession] full error:", e);
   }
 };
+
+// ── LATE JOINERS ──────────────────────────────────────────────────────────────
+// Someone who joins after matching started gets a player doc with pending:true
+// and waits on the "Asking to join" screen. The host sees a card on top of
+// whatever screen they're on: "Let in" sets pending:false (and resets their
+// likes for the current round), "Not now" sets declined:true. When a player is
+// let in, the match threshold is recalculated for the bigger group (same
+// majority rule as startMatching) and saved to the session doc.
+function renderJoinRequests() {
+  const el = document.getElementById("join-requests");
+  if (!el) return;
+  const list = Object.values(S.pendingPlayers || {});
+  if (!S.isHost || !list.length) { el.style.display = "none"; el.innerHTML = ""; return; }
+  el.innerHTML = list.map(p => `
+    <div class="join-request">
+      <div class="join-request-msg">🙋 <b>${esc(p.name)}</b> wants to join mid-round</div>
+      <div class="join-request-btns">
+        <button class="join-yes" onclick="answerJoinRequest('${esc(p.id)}', true)">Let in</button>
+        <button class="join-no"  onclick="answerJoinRequest('${esc(p.id)}', false)">Not now</button>
+      </div>
+    </div>`).join("");
+  el.style.display = "block";
+}
+
+window.answerJoinRequest = async (pid, letIn) => {
+  const p = S.pendingPlayers?.[pid];
+  if (!p || !S.isHost) return;
+  delete S.pendingPlayers[pid];
+  renderJoinRequests();
+  try {
+    if (letIn) {
+      await withTimeout(updateDoc(playerRef(S.sessionCode, pid),
+        { pending: false, likes: [], batch: S.currentBatch, done: false }), 8000, "let in");
+      const count = Object.keys(S.players).length + 1;
+      S.matchThreshold = count <= 2 ? 2 : Math.floor(count / 2) + 1;
+      await withTimeout(updateDoc(sessionRef(S.sessionCode), { matchThreshold: S.matchThreshold }), 8000, "threshold");
+      showToast(`✅ ${p.name} joined — ${S.matchThreshold} of ${count} likes now make a match`, 4000);
+    } else {
+      await withTimeout(updateDoc(playerRef(S.sessionCode, pid), { pending: false, declined: true }), 8000, "decline");
+    }
+  } catch (e) {
+    showToast(`⚠️ Couldn't answer ${p.name}'s request (${e?.code || e?.message})`, 5000);
+    console.error("[joinRequest]", e);
+  }
+};
+
+// Runs on the late joiner's phone whenever their own player doc changes.
+function onMyLateJoinAnswer(me) {
+  if (me.declined) {
+    S.lateJoinPending = false;
+    showToast("The host said not now — maybe next time!", 5000);
+    resetApp();
+    return;
+  }
+  if (me.pending) return;
+  // Let in: load the round the group is on right now
+  S.lateJoinPending = false;
+  const d = S.lastRoot;
+  if (d && d.status === "swiping" && d.restaurantList?.length) {
+    S.restaurants     = d.restaurantList;
+    S.batches         = makeBatches(S.restaurants);
+    S.listVersion     = d.listVersion || 1;
+    S.batchGeneration = d.batchGeneration || 0;
+    S.radius          = d.radius || S.radius;
+    S.milesApart      = d.milesApart ?? 0;
+    S.matchThreshold  = d.matchThreshold || S.matchThreshold;
+    S.swiping         = true;
+    S.myLikes         = [];
+    loadBatch(d.currentBatch || 0);
+    showScreen("screen-swipe");
+  } else {
+    showScreen("screen-lobby");
+    renderLobbyPlayerList();
+  }
+  showToast("🎉 You're in! Start swiping");
+}
+
+window.cancelLateJoin = async () => {
+  const code = S.sessionCode, pid = S.playerId;
+  S.lateJoinPending = false;
+  resetApp();
+  try { await updateDoc(playerRef(code, pid), { pending: false, declined: true }); } catch {}
+};
+
+// ── INVITE LINK + QR CODE ─────────────────────────────────────────────────────
+// Friends can join by tapping a link (…/?join=4829) or scanning a QR code in the
+// lobby, instead of typing the code. The link only fills in the code on the Join
+// screen; the person still adds their name and location and taps Join.
+// The QR drawing library is loaded from jsDelivr only when a lobby opens, and is
+// pinned to one version with an integrity hash so the file can't be swapped.
+function inviteUrl(code) {
+  return `${location.origin}${location.pathname}?join=${encodeURIComponent(code)}`;
+}
+
+let _qrLibPromise = null;
+function loadQrLib() {
+  if (window.qrcode) return Promise.resolve();
+  if (_qrLibPromise) return _qrLibPromise;
+  _qrLibPromise = new Promise((resolve, reject) => {
+    const sc = document.createElement("script");
+    sc.src         = "https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js";
+    sc.integrity   = "sha384-8FWZA6BGMXhsfO+BLtrJK0We6gg5o1JyO8xQm6peWDEUs17ACA5ziE/NIAkl9z2k";
+    sc.crossOrigin = "anonymous";
+    sc.onload  = resolve;
+    sc.onerror = () => { _qrLibPromise = null; reject(new Error("QR library failed to load")); };
+    document.head.appendChild(sc);
+  });
+  return _qrLibPromise;
+}
+
+// Draws the QR code for the current session. If the library can't load
+// (offline, blocked), the QR box just stays hidden — the code and link still work.
+async function renderInviteQr() {
+  const el = document.getElementById("lobby-qr");
+  if (!el || !S.sessionCode) return;
+  const code = S.sessionCode;
+  try {
+    await loadQrLib();
+    if (S.sessionCode !== code) return;           // left the lobby while loading
+    const qr = window.qrcode(0, "M");
+    qr.addData(inviteUrl(code));
+    qr.make();
+    el.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true, alt: `QR code to join session ${code}` });
+    el.style.display = "block";
+  } catch (e) {
+    el.style.display = "none";
+    console.warn("[invite] QR unavailable:", e.message);
+  }
+}
+
+// Share button: uses the phone's share sheet (Messages, WhatsApp…) when there is
+// one, otherwise copies the link.
+window.shareInvite = async () => {
+  if (!S.sessionCode) return;
+  const url  = inviteUrl(S.sessionCode);
+  const text = `Help pick where we eat! Join my GrubMatch (code ${S.sessionCode})`;
+  if (navigator.share) {
+    try { await navigator.share({ title: "Join my GrubMatch", text, url }); return; }
+    catch (e) { if (e.name === "AbortError") return; }
+  }
+  try { await navigator.clipboard.writeText(`${text}\n${url}`); showToast("🔗 Invite link copied!"); }
+  catch { showToast(`Share this link: ${url}`, 6000); }
+};
+
+// Runs once when the page opens: a ?join=CODE link goes straight to the Join
+// screen with the code filled in; ?spots opens Our Spots (used by the
+// "remind me to rate it" calendar reminder). The address bar is then cleaned up
+// so a refresh doesn't repeat it.
+function handleLaunchLink() {
+  const q    = new URLSearchParams(location.search);
+  const code = (q.get("join") || "").trim();
+  if (/^\d{4,6}$/.test(code)) {
+    document.getElementById("join-code").value = code;
+    showScreen("screen-join");
+    const nameEl = document.getElementById("join-name");
+    if (!nameEl.value) nameEl.focus();
+    showToast(`👋 Joining session ${code} — add your name and tap Join`, 4000);
+  } else if (q.has("spots")) {
+    openSpots();
+  }
+  if (q.has("join") || q.has("spots")) history.replaceState(null, "", location.pathname);
+}
 
 // ── LOBBY ──────────────────────────────────────────────────────────────────────
 function populateLobbyUI(isHost) {
@@ -860,6 +1341,9 @@ function populateLobbyUI(isHost) {
   document.getElementById("lobby-sub").textContent   = isHost
     ? "Waiting for group members to join…"
     : "Waiting for host to start…";
+
+  document.getElementById("lobby-qr").style.display = "none";
+  renderInviteQr();
 }
 
 function renderLobbyPlayerList() {
@@ -869,8 +1353,8 @@ function renderLobbyPlayerList() {
 
   el.innerHTML = players.map(p => `
     <div class="lobby-player-item">
-      <div class="lobby-player-avatar">${p.name.charAt(0).toUpperCase()}</div>
-      <span class="lobby-player-name">${p.name}${p.id === S.playerId ? " <span class='lobby-you-tag'>You</span>" : ""}</span>
+      <div class="lobby-player-avatar">${esc((p.name || "?").charAt(0).toUpperCase())}</div>
+      <span class="lobby-player-name">${esc(p.name)}${p.id === S.playerId ? " <span class='lobby-you-tag'>You</span>" : ""}</span>
       <span class="lobby-player-check">✓</span>
     </div>
   `).join("");
@@ -893,6 +1377,8 @@ window.leaveLobby = () => {
   if (S.isHost && guestCount > 0) {
     if (!confirm(`Leaving will end the session for all ${guestCount + 1} members. Go back?`)) return;
   }
+  clearActive();
+  document.getElementById("join-requests").style.display = "none";
   S.unsubscribeFns.forEach(fn => fn());
   S.unsubscribeFns = [];
   // Restore setup form values so the host doesn't lose their choices
@@ -972,6 +1458,8 @@ function loadBatch(batchIdx) {
     stack.appendChild(buildCard(r, batch.length - 1 - ri, batch.length));
   });
   setupDrag();
+  if (S.completeTimer) { clearTimeout(S.completeTimer); S.completeTimer = null; }
+  updateUndoBtn();
 }
 
 function buildCard(r, idx) {
@@ -980,12 +1468,12 @@ function buildCard(r, idx) {
   card.id        = `card-${idx}`;
   card.dataset.idx = idx;
 
-  const websiteAttr = r.website ? `data-website="${r.website}"` : "";
+  const websiteAttr = r.website ? `data-website="${esc(r.website)}"` : "";
 
   const imgHtml = r.image
     ? `<div class="card-img-wrap" style="position:relative;height:200px;overflow:hidden" ${websiteAttr}>
         <div class="card-img-skeleton" style="position:absolute;inset:0"></div>
-        <img class="card-image" src="${r.image}" alt="${r.name}"
+        <img class="card-image" src="${esc(r.image)}" alt="${esc(r.name)}"
           onload="this.classList.add('loaded');this.previousElementSibling.style.display='none'"
           onerror="this.parentNode.outerHTML='<div class=\\'card-emoji-bg\\'>${r.emoji}</div>'">
        </div>`
@@ -1001,7 +1489,7 @@ function buildCard(r, idx) {
     const pills = players.map(p => {
       const d = milesApart(p.lat, p.lng, r.lat, r.lng);
       const label = d < 0.1 ? "Nearby" : `${d.toFixed(1)} mi`;
-      const initial = (p.name || "?").charAt(0).toUpperCase();
+      const initial = esc((p.name || "?").charAt(0).toUpperCase());
       return `<div class="card-player-dist-pill"><span class="card-player-initial">${initial}</span>${label}</div>`;
     }).join("");
     return `<div class="card-player-distances">${pills}</div>`;
@@ -1012,17 +1500,48 @@ function buildCard(r, idx) {
     <div class="swipe-overlay overlay-nope" id="overlay-nope-${idx}">✕ NOPE</div>
     ${imgHtml}
     <div class="card-body">
-      <div class="card-cuisine">${r.cuisine}</div>
-      <div class="card-name">${r.name}</div>
+      <div class="card-cuisine">${esc(r.cuisine)}</div>
+      <div class="card-name">${esc(r.name)}</div>
       <div class="card-meta">
-        <div class="card-rating"><span class="star">★</span> ${r.rating}</div>
-        <div class="card-distance">${cardDistance(r)}</div>
-        <div class="card-price">${r.price}</div>
+        <div class="card-rating"><span class="star">★</span> ${esc(r.rating)}${r.reviewCount ? `<span class="card-reviews">(${formatCount(r.reviewCount)})</span>` : ""}</div>
+        <div class="card-distance">${esc(cardDistance(r))}${travelTime(r) ? ` · ${travelTime(r)}` : ""}</div>
+        <div class="card-price">${esc(r.price)}</div>
       </div>
-      ${r.address ? `<div class="card-address">${r.address}</div>` : ""}
+      ${r.address ? `<div class="card-address">${esc(r.address)}</div>` : ""}
+      ${cardTags(r)}
       ${playerDistancePills}
     </div>`;
   return card;
+}
+
+// ── RICHER CARDS ──────────────────────────────────────────────────────────────
+// Review count, a rough travel time, and up to 4 tags from data Google already
+// returns (openNow / outdoorSeating / vegetarian come from netlify/functions/google.js).
+// A tag only shows when Google says it's true, never as a guess.
+function formatCount(n) {
+  n = Number(n) || 0;
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
+}
+
+// Rough guess from this phone's straight-line distance: walking at 3 mph up to
+// 1.5 mi, otherwise driving at ~25 mph plus 2 min to park. Shown with "~".
+function travelTime(r) {
+  if (r.lat == null || r.lng == null || S.userLat == null || S.userLng == null) return "";
+  const mi = milesApart(S.userLat, S.userLng, r.lat, r.lng);
+  if (mi <= 1.5) return `~${Math.max(1, Math.round(mi * 20))} min walk`;
+  return `~${Math.round(mi * 2.4 + 2)} min drive`;
+}
+
+function cardTags(r) {
+  const tags = [];
+  if (r.openNow === true)  tags.push(`<span class="card-tag open">Open now</span>`);
+  if (r.openNow === false) tags.push(`<span class="card-tag closed">Closed now</span>`);
+  if (r.outdoorSeating)    tags.push(`<span class="card-tag">Patio</span>`);
+  if (r.vegetarian)        tags.push(`<span class="card-tag">Vegetarian OK</span>`);
+  if (r.reservable)        tags.push(`<span class="card-tag">Reservations</span>`);
+  if (r.delivery)          tags.push(`<span class="card-tag">Delivery</span>`);
+  if (r.takeout)           tags.push(`<span class="card-tag">Takeout</span>`);
+  return tags.length ? `<div class="card-tags">${tags.slice(0, 4).join("")}</div>` : "";
 }
 
 function updateProgress() {
@@ -1121,8 +1640,11 @@ window.swipe = function(direction) {
 
   S.currentCardIndex++;
   updateProgress();
+  updateUndoBtn();
 
+  const expected = S.currentCardIndex;
   setTimeout(() => {
+    if (S.currentCardIndex !== expected) return;   // undone in the meantime
     const next = getTopCard();
     if (next) {
       next.classList.remove("behind");
@@ -1130,7 +1652,57 @@ window.swipe = function(direction) {
     }
   }, 150);
 
-  if (S.currentCardIndex >= (S.batches[S.currentBatch]?.length || 0)) setTimeout(batchComplete, 400);
+  // After the last card there's a short pause before the round is sent, so a
+  // slip on the last card can still be undone.
+  if (S.currentCardIndex >= (S.batches[S.currentBatch]?.length || 0)) {
+    S.completeTimer = setTimeout(() => { S.completeTimer = null; batchComplete(); }, 900);
+  }
+};
+
+// ── UNDO ───────────────────────────────────────────────────────────────────────
+// Brings back the last card of this round. Works until the round is sent to the
+// group (after that the likes are already counted).
+function updateUndoBtn() {
+  const btn = document.getElementById("btn-undo");
+  if (btn) btn.disabled = !(S.currentCardIndex > 0);
+}
+
+window.undoSwipe = function() {
+  if (S.isDragging || S.currentCardIndex === 0) return;
+  const size = S.batches[S.currentBatch]?.length || 0;
+  if (S.currentCardIndex >= size) {
+    if (!S.completeTimer) return;                 // round already sent
+    clearTimeout(S.completeTimer);
+    S.completeTimer = null;
+  }
+  // The card that had moved to the top goes back behind
+  document.getElementById(`card-${S.currentCardIndex}`)?.classList.add("behind");
+  document.getElementById(`dot-${S.currentCardIndex}`)?.classList.remove("current");
+
+  S.currentCardIndex--;
+  const idx       = S.currentCardIndex;
+  const globalIdx = S.currentBatch * 5 + idx;
+  const last      = S.batchDecisions.pop();
+  if (last === "like") {
+    const i = S.myLikes.lastIndexOf(globalIdx);
+    if (i >= 0) S.myLikes.splice(i, 1);
+    S.totalLiked--; S.batchLiked--;
+  } else {
+    S.totalPassed--; S.batchPassed--;
+  }
+
+  const card = document.getElementById(`card-${idx}`);
+  if (card) {
+    card.style.transition = "transform 0.3s ease, opacity 0.3s ease";
+    card.classList.remove("swiping-right", "swiping-left", "behind");
+    card.style.transform = "";
+    document.getElementById(`overlay-like-${idx}`).style.opacity = 0;
+    document.getElementById(`overlay-nope-${idx}`).style.opacity = 0;
+  }
+  const dot = document.getElementById(`dot-${idx}`);
+  if (dot) { dot.classList.remove("liked", "disliked"); dot.classList.add("current"); }
+  updateProgress();
+  updateUndoBtn();
 };
 
 async function batchComplete() {
@@ -1383,6 +1955,7 @@ async function showMatch(r, matchedByNames) {
   if (!r) return;
   S.matchedByNames   = matchedByNames || [];
   S.matchedRestaurant = r;               // stored for share functionality
+  recordMatchInHistory(r, S.matchedByNames);   // remember it for "Our Spots"
 
   document.getElementById("match-name-title").textContent = r.name;
   document.getElementById("match-cuisine").textContent    = r.cuisine;
@@ -1424,6 +1997,11 @@ async function showMatch(r, matchedByNames) {
   } else {
     imgEl.innerHTML = `<div class="match-card-emoji" style="${wrapStyle}" ${wrapClick}>${r.emoji||'🍽'}</div>`;
   }
+
+  const dirBtn = document.getElementById("btn-directions-main");
+  dirBtn.onclick = () => window.open(`https://maps.google.com/?q=${encodeURIComponent(r.address || r.name)}`, "_blank");
+  dirBtn.querySelector(".action-sub").textContent = r.address || "Google Maps";
+  renderRunnerUp();
 
   const callBtn = document.getElementById("btn-call-persistent");
   callBtn.style.display = r.phone ? "flex" : "none";
@@ -1471,6 +2049,65 @@ async function showMatch(r, matchedByNames) {
   renderActionPanels({ ...r, ...flags }, false);
 }
 
+// ── BETTER ENDING: rate-it reminder + runner-up ───────────────────────────────
+// "Remind me to rate it" downloads a small calendar file (.ics) for tonight —
+// 9 pm, or 2 hours from now if it's already past 7 pm — with a link that opens
+// Our Spots. Phones open .ics files straight into the Calendar app.
+window.remindToRate = () => {
+  const r = S.matchedRestaurant; if (!r) return;
+  const start = new Date();
+  if (start.getHours() >= 19) start.setHours(start.getHours() + 2, 0, 0, 0);
+  else start.setHours(21, 0, 0, 0);
+  const end = new Date(start.getTime() + 15 * 60 * 1000);
+  const stamp = d => d.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  const icsText = t => String(t).replace(/\\/g, "\\\\").replace(/([,;])/g, "\\$1").replace(/\r?\n/g, "\\n");
+  const link = `${location.origin}${location.pathname}?spots`;
+  const ics = [
+    "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//GrubMatch//EN", "BEGIN:VEVENT",
+    `UID:grubmatch-${S.sessionCode}-${Date.now()}@grubmatch`,
+    `DTSTAMP:${stamp(new Date())}`, `DTSTART:${stamp(start)}`, `DTEND:${stamp(end)}`,
+    `SUMMARY:${icsText(`Rate ${r.name} on GrubMatch ⭐`)}`,
+    `DESCRIPTION:${icsText(`How was ${r.name}? Tap to rate it for your group: ${link}`)}`,
+    `URL:${link}`,
+    "BEGIN:VALARM", "ACTION:DISPLAY", `DESCRIPTION:${icsText(`Rate ${r.name} on GrubMatch`)}`, "TRIGGER:PT0M", "END:VALARM",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
+  a.download = `rate-${(r.name || "spot").replace(/[^a-z0-9]+/gi, "-").toLowerCase()}.ics`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  const when = start.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  showToast(`⭐ Reminder for ${when} — it's also saved in Our Spots`, 4000);
+};
+
+// Runner-up: the next most-liked place. Anyone can switch the whole group to it;
+// the old pick becomes the runner-up, so the group can switch back.
+function renderRunnerUp() {
+  const btn = document.getElementById("btn-runner-up"); if (!btn) return;
+  const ru = S.runnerUp, r = ru && S.restaurants[ru.index];
+  if (!r) { btn.style.display = "none"; return; }
+  btn.querySelector(".action-title").textContent = `Not feeling it? Switch to ${r.name}`;
+  btn.querySelector(".action-sub").textContent   = `Runner-up${ru.names.length ? " · liked by " + formatLikedBy(ru.names) : ""}`;
+  btn.style.display = "flex";
+}
+
+window.switchToRunnerUp = async () => {
+  const ru = S.runnerUp, r = ru && S.restaurants[ru.index];
+  if (!r) return;
+  if (!confirm(`Switch everyone's pick to ${r.name}?`)) return;
+  try {
+    await withTimeout(updateDoc(sessionRef(S.sessionCode), {
+      matchedIndex:   ru.index,
+      matchedByNames: ru.names,
+      runnerUpIndex:  S.shownMatchIndex,
+      runnerUpNames:  S.matchedByNames || [],
+    }), 8000, "switch");
+  } catch (e) {
+    showToast(`⚠️ Couldn't switch (${e?.code || e?.message})`, 5000);
+  }
+};
+
 // ── PLATFORM LOGOS ────────────────────────────────────────────────────────────
 const PLATFORM_LOGOS = {
   doordash:  `<svg width="26" height="26" viewBox="0 0 26 26" xmlns="http://www.w3.org/2000/svg"><rect width="26" height="26" rx="6" fill="#FF3008"/><path d="M7 7h6C16.9 7 20 10 20 13s-3.1 6-7 6H7V7z" fill="white"/><ellipse cx="13.2" cy="13" rx="2.9" ry="2.9" fill="#FF3008"/></svg>`,
@@ -1483,19 +2120,12 @@ const PLATFORM_LOGOS = {
 
 function renderActionPanels(r, loading) {
   const name    = encodeURIComponent(r.name);
-  const addr    = encodeURIComponent(r.address || r.name);
   const isPizza = /pizza|pizzeria/i.test(r.cuisine + " " + r.name);
 
   if (loading) {
     document.getElementById("panel-dine").innerHTML = `
-      <div class="service-loading">🔍 Checking reservations…</div>
-      <button class="match-action-btn secondary" id="btn-directions">
-        <span class="action-icon">📍</span>
-        <span class="action-text"><span class="action-title">Get Directions</span><span class="action-sub">Google Maps</span></span>
-        <span class="action-arrow">→</span>
-      </button>`;
+      <div class="service-loading">🔍 Checking reservations…</div>`;
     document.getElementById("panel-delivery").innerHTML = `<div class="service-loading">🔍 Checking delivery…</div>`;
-    document.getElementById("btn-directions").onclick = () => window.open(`https://maps.google.com/?q=${addr}`, "_blank");
     return;
   }
 
@@ -1522,19 +2152,13 @@ function renderActionPanels(r, loading) {
       <span class="action-icon">${faviconImg(r.website)}</span>
       <span class="action-text"><span class="action-title">Visit Website</span><span class="action-sub">${r.website.replace(/^https?:\/\/(www\.)?/,"").split("/")[0]}</span></span>
       <span class="action-arrow">→</span>
-    </button>` : ""}
-    <button class="match-action-btn secondary" id="btn-directions">
-      <span class="action-icon">📍</span>
-      <span class="action-text"><span class="action-title">Get Directions</span><span class="action-sub">Google Maps</span></span>
-      <span class="action-arrow">→</span>
-    </button>`;
+    </button>` : ""}`;
 
   if (showReservations) {
     document.getElementById("btn-opentable").onclick = () => window.open(otSearch, "_blank");
     document.getElementById("btn-resy").onclick      = () => window.open(`https://resy.com/cities/search?query=${name}`, "_blank");
   }
   if (r.website) document.getElementById("btn-website-dine").onclick = () => window.open(r.website, "_blank");
-  document.getElementById("btn-directions").onclick = () => window.open(`https://maps.google.com/?q=${addr}`, "_blank");
 
   const showDelivery = r.delivery !== false;
   document.getElementById("panel-delivery").innerHTML = showDelivery ? `
@@ -1593,6 +2217,9 @@ window.switchTab = function(tab) {
 
 window.resetApp = () => {
   S.unsubscribeFns.forEach(fn => fn());
+  clearActive();
+  prefillNames();
+  document.getElementById("join-requests").style.display = "none";
   S = {
     sessionCode: null, playerId: PLAYER_ID, isHost: false,
     userName: null,
@@ -1662,6 +2289,10 @@ function showBanner(msg) {
   el.textContent = msg;
   el.style.display = "flex";
 }
+
+prefillNames();
+handleLaunchLink();
+checkRejoin();
 </script>
 
 <style>
@@ -1695,6 +2326,11 @@ function showBanner(msg) {
   .logo-text span{color:var(--accent)}
   .tagline{color:var(--muted);font-size:16px;margin-top:8px;font-weight:300}
   .landing-mid{width:100%}
+  .rejoin-card{background:rgba(255,209,102,.08);border:1.5px solid rgba(255,209,102,.45);border-radius:16px;padding:14px 16px;margin-top:28px;text-align:center}
+  .rejoin-msg{color:var(--accent2);font-size:14px;line-height:1.5;margin-bottom:12px}
+  .rejoin-msg b{color:var(--text)}
+  .rejoin-btn{padding:14px 20px;font-size:16px}
+  .rejoin-dismiss{background:none;border:none;color:var(--muted);font-size:13px;margin-top:8px;cursor:pointer;text-decoration:underline}
   .role-buttons{display:flex;flex-direction:column;gap:12px;width:100%;margin-top:40px}
 
   .btn-primary{background:var(--accent);color:white;border:none;border-radius:14px;padding:18px 24px;font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:700;cursor:pointer;transition:transform .15s,opacity .15s;width:100%}
@@ -1702,6 +2338,19 @@ function showBanner(msg) {
   .btn-primary:disabled{opacity:.5;cursor:not-allowed;transform:none}
   .btn-secondary{background:var(--surface);color:var(--text);border:1.5px solid var(--border);border-radius:14px;padding:18px 24px;font-family:'Plus Jakarta Sans',sans-serif;font-size:17px;font-weight:700;cursor:pointer;transition:transform .15s;width:100%}
   .btn-secondary:active{transform:scale(.97)}
+  .spots-empty{color:var(--muted);text-align:center;line-height:1.6;padding:40px 12px;font-size:14px}
+  .spot-card{background:var(--surface);border:1.5px solid var(--border);border-radius:16px;padding:14px 16px;margin-bottom:12px}
+  .spot-top{display:flex;gap:12px;align-items:center}
+  .spot-emoji{font-size:30px}
+  .spot-name{font-family:'Plus Jakarta Sans',sans-serif;font-weight:800;font-size:17px}
+  .spot-sub{color:var(--muted);font-size:12px;margin-top:2px}
+  .spot-stars{display:flex;align-items:center;gap:2px;margin-top:10px}
+  .star-btn{background:none;border:none;font-size:30px;line-height:1;color:var(--border);cursor:pointer;padding:2px 3px}
+  .star-btn.on{color:var(--accent2)}
+  .spot-stars-label{color:var(--muted);font-size:12px;margin-left:8px}
+  .spot-note{color:var(--muted);font-size:12px;margin-top:10px}
+  .spot-group{color:var(--muted);font-size:12px;margin-top:8px;line-height:1.5}
+  .spot-group b{color:var(--text)}
   .btn-ghost{background:transparent;color:var(--muted);border:none;font-size:14px;cursor:pointer;padding:10px;font-family:'Inter',sans-serif;width:100%;text-align:center}
   .btn-share{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:13px;background:var(--surface);border:1.5px solid var(--border);border-radius:14px;color:var(--muted);font-family:'Plus Jakarta Sans',sans-serif;font-size:14px;font-weight:700;cursor:pointer;transition:transform .15s,border-color .15s}
   .btn-share:active{transform:scale(.97)}
@@ -1733,6 +2382,12 @@ function showBanner(msg) {
   .code-label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:12px}
   .code-value{font-family:'Plus Jakarta Sans',sans-serif;font-size:48px;font-weight:800;letter-spacing:8px;color:var(--accent2);cursor:pointer}
   .code-hint{font-size:13px;color:var(--muted);margin-top:12px}
+  .invite-qr{width:148px;height:148px;margin:16px auto 0;background:#fff;border-radius:12px;padding:6px}
+  .invite-qr svg{width:100%;height:100%;display:block}
+  .invite-qr-hint{display:none;font-size:12px;color:var(--muted);margin-top:6px}
+  .invite-qr[style*="block"]+.invite-qr-hint{display:block}
+  .btn-invite{margin-top:14px;width:100%;background:var(--accent);color:white;border:none;border-radius:12px;padding:12px 16px;font-family:'Plus Jakarta Sans',sans-serif;font-size:15px;font-weight:700;cursor:pointer}
+  .btn-invite:active{transform:scale(.97)}
 
   /* Session info pills row */
   .lobby-session-info{display:flex;gap:8px;flex-wrap:wrap}
@@ -1766,7 +2421,7 @@ function showBanner(msg) {
   .batch-indicator{font-family:'Plus Jakarta Sans',sans-serif;font-size:13px;font-weight:700;color:var(--accent);background:rgba(255,107,53,.1);padding:4px 10px;border-radius:20px}
   .progress-bar-wrap{height:3px;background:var(--border);border-radius:2px;margin-bottom:20px}
   .progress-bar-fill{height:100%;background:var(--accent);border-radius:2px;transition:width .4s ease}
-  .card-stack{position:relative;height:390px;margin-bottom:20px}
+  .card-stack{position:relative;height:420px;margin-bottom:20px}
   .restaurant-card{position:absolute;inset:0;background:var(--card);border-radius:var(--radius);overflow:hidden;border:1.5px solid var(--border);transition:transform .3s ease,opacity .3s ease;cursor:grab;user-select:none;-webkit-user-select:none}
   .restaurant-card.behind{transform:scale(.96) translateY(8px);opacity:.5;pointer-events:none}
   .restaurant-card.swiping-right{transform:translateX(120%) rotate(12deg) !important;opacity:0}
@@ -1793,6 +2448,13 @@ function showBanner(msg) {
   .action-btn:active{transform:scale(.92)}
   .btn-nope{background:rgba(239,35,60,.15);border:2px solid rgba(239,35,60,.4);color:var(--red)}
   .btn-like{background:rgba(6,214,160,.15);border:2px solid rgba(6,214,160,.4);color:var(--green)}
+  .btn-undo{width:48px;height:48px;align-self:center;font-size:20px;background:var(--surface);border:1.5px solid var(--border);color:var(--accent2)}
+  .btn-undo:disabled{opacity:.3;cursor:default}
+  .card-reviews{color:var(--muted);font-size:12px;margin-left:3px}
+  .card-tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .card-tag{font-family:'Inter',sans-serif;font-size:11px;padding:3px 9px;border-radius:20px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:var(--text)}
+  .card-tag.open{color:var(--green);border-color:rgba(6,214,160,.45)}
+  .card-tag.closed{color:var(--red);border-color:rgba(239,35,60,.45)}
   .batch-dots{display:flex;gap:8px;justify-content:center}
   .batch-dot{width:8px;height:8px;border-radius:50%;background:var(--border);transition:all .3s}
   .batch-dot.liked{background:var(--green)}
@@ -1801,7 +2463,14 @@ function showBanner(msg) {
   .radius-notice{background:rgba(255,209,102,.08);border:1px solid rgba(255,209,102,.25);border-radius:12px;padding:12px 16px;font-size:13px;color:var(--accent2);text-align:center;display:none;margin-bottom:8px}
 
   /* WAITING */
-  #screen-waiting{justify-content:center;align-items:center;text-align:center;gap:24px}
+  #screen-waiting,#screen-late-wait{justify-content:center;align-items:center;text-align:center;gap:24px}
+  #join-requests{position:fixed;top:12px;left:50%;transform:translateX(-50%);width:calc(100% - 24px);max-width:416px;z-index:998}
+  .join-request{background:var(--card);border:1.5px solid var(--accent2);border-radius:16px;padding:12px 14px;margin-bottom:8px;box-shadow:0 8px 30px rgba(0,0,0,.5)}
+  .join-request-msg{font-size:14px;margin-bottom:10px}
+  .join-request-btns{display:flex;gap:8px}
+  .join-request-btns button{flex:1;border-radius:10px;padding:10px;font-family:'Plus Jakarta Sans',sans-serif;font-weight:700;font-size:14px;cursor:pointer}
+  .join-yes{background:var(--green);color:#0f0e0c;border:none}
+  .join-no{background:var(--surface);color:var(--text);border:1.5px solid var(--border)}
   .waiting-icon{width:100px;height:100px;background:rgba(255,107,53,.1);border:2px solid rgba(255,107,53,.3);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:44px;animation:spin-slow 4s linear infinite}
   @keyframes spin-slow{to{transform:rotate(360deg)}}
   .waiting-title{font-size:28px;font-weight:800}
@@ -1882,6 +2551,7 @@ function showBanner(msg) {
 </div>
 
 <div id="toast" class="toast">✓</div>
+<div id="join-requests" style="display:none"></div>
 
 <!-- ── LANDING ─────────────────────────────────────────────────────────────── -->
 <div id="screen-landing" class="screen active">
@@ -1891,9 +2561,11 @@ function showBanner(msg) {
     <div class="tagline">Stop debating. Start eating.</div>
   </div>
   <div class="landing-mid">
+    <div class="rejoin-card" style="display:none"></div>
     <div class="role-buttons">
       <button class="btn-primary" onclick="showScreen('screen-setup')">🔥 Start a Session</button>
       <button class="btn-secondary" onclick="showScreen('screen-join')">👫 Join a Session</button>
+      <button class="btn-secondary" id="spots-badge" onclick="openSpots()">⭐ Our Spots</button>
     </div>
   </div>
   <div style="text-align:center;color:var(--muted);font-size:12px">Everyone opens this page on their own phone</div>
@@ -1908,7 +2580,7 @@ function showBanner(msg) {
 
   <div class="form-group">
     <div class="form-label">Your Name</div>
-    <input class="form-input" id="setup-name" type="text" placeholder="e.g. Alex" />
+    <input class="form-input" id="setup-name" type="text" maxlength="20" placeholder="e.g. Alex" />
   </div>
 
   <div class="form-group">
@@ -1981,7 +2653,10 @@ function showBanner(msg) {
   <div class="code-display">
     <div class="code-label">Session Code</div>
     <div class="code-value" id="lobby-code">—</div>
-    <div class="code-hint">Tap to copy · Share with your group</div>
+    <div class="code-hint">Tap the code to copy it</div>
+    <div class="invite-qr" id="lobby-qr" style="display:none"></div>
+    <div class="invite-qr-hint">Friends can scan this to join</div>
+    <button class="btn-invite" onclick="shareInvite()">🔗 Share invite link</button>
   </div>
 
   <!-- Error banner — shown when restaurant load fails mid-session -->
@@ -2031,9 +2706,10 @@ function showBanner(msg) {
     <div class="back-btn" onclick="showScreen('screen-landing')">←</div>
     <div><div class="screen-title">Join Session</div><div class="screen-sub">Enter the code from your host</div></div>
   </div>
+  <div class="rejoin-card" style="display:none;margin-top:16px"></div>
   <div class="form-group">
     <div class="form-label">Your Name</div>
-    <input class="form-input" id="join-name" type="text" placeholder="e.g. Jordan" />
+    <input class="form-input" id="join-name" type="text" maxlength="20" placeholder="e.g. Jordan" />
   </div>
   <div class="form-group">
     <div class="form-label">Your Location</div>
@@ -2055,6 +2731,15 @@ function showBanner(msg) {
   <button class="btn-primary" style="margin-top:24px" onclick="joinSession()">Join Session →</button>
 </div>
 
+<!-- ── OUR SPOTS ──────────────────────────────────────────────────────────── -->
+<div id="screen-spots" class="screen">
+  <div class="screen-header">
+    <div class="back-btn" onclick="showScreen('screen-landing')">←</div>
+    <div><div class="screen-title">Our Spots</div><div class="screen-sub">Places you matched on — rate them after you eat</div></div>
+  </div>
+  <div id="spots-list"></div>
+</div>
+
 <!-- ── SWIPING ─────────────────────────────────────────────────────────────── -->
 <div id="screen-swipe" class="screen">
   <div class="swipe-header">
@@ -2070,6 +2755,7 @@ function showBanner(msg) {
         <path d="M5 5L19 19M19 5L5 19" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
       </svg>
     </button>
+    <button class="action-btn btn-undo" id="btn-undo" onclick="undoSwipe()" aria-label="Undo last swipe" title="Undo last swipe" disabled>↩</button>
     <button class="action-btn btn-like" onclick="swipe('right')" aria-label="Like">
       <svg width="26" height="24" viewBox="0 0 26 24" fill="currentColor" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
         <path d="M13 22.5C13 22.5 1.5 15 1.5 7.5C1.5 4.46243 3.96243 2 7 2C9.20914 2 11.1264 3.27483 12 5.11803C12.8736 3.27483 14.7909 2 17 2C20.0376 2 22.5 4.46243 22.5 7.5C22.5 15 13 22.5 13 22.5Z"/>
@@ -2097,6 +2783,14 @@ function showBanner(msg) {
   </div>
 </div>
 
+<!-- ── LATE JOIN: waiting for the host ─────────────────────────────────────── -->
+<div id="screen-late-wait" class="screen">
+  <div class="waiting-icon" style="animation:none">🙋</div>
+  <div class="waiting-title">Asking to join…</div>
+  <div class="waiting-sub">This group already started swiping. We've asked the host to let you in — hang tight.</div>
+  <button class="btn-ghost" onclick="cancelLateJoin()">Cancel</button>
+</div>
+
 <!-- ── MATCH ───────────────────────────────────────────────────────────────── -->
 <div id="screen-match" class="screen">
   <canvas id="confetti-canvas"></canvas>
@@ -2118,6 +2812,15 @@ function showBanner(msg) {
     </div>
   </div>
 
+  <button class="match-action-btn primary" id="btn-directions-main" style="width:100%">
+    <span class="action-icon">🧭</span>
+    <span class="action-text">
+      <span class="action-title">Get Directions</span>
+      <span class="action-sub">Google Maps</span>
+    </span>
+    <span class="action-arrow">→</span>
+  </button>
+
   <button class="match-action-btn call-btn" id="btn-call-persistent" style="display:none;width:100%">
     <span class="action-icon">📞</span>
     <span class="action-text">
@@ -2137,6 +2840,15 @@ function showBanner(msg) {
 
   <button class="btn-share" onclick="shareMatch()">
     <span class="btn-share-icon">↑</span> Share This Match
+  </button>
+  <button class="btn-share" onclick="remindToRate()">⭐ Remind me to rate it tonight</button>
+  <button class="match-action-btn secondary" id="btn-runner-up" onclick="switchToRunnerUp()" style="display:none;width:100%">
+    <span class="action-icon">🔁</span>
+    <span class="action-text">
+      <span class="action-title">Not feeling it?</span>
+      <span class="action-sub">Runner-up</span>
+    </span>
+    <span class="action-arrow">→</span>
   </button>
   <button class="btn-ghost" onclick="resetApp()" style="margin-top:4px">Start a New Session</button>
 </div>

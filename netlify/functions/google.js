@@ -262,6 +262,9 @@ async function searchNewApi(lat, lng, radiusMeters, term, priceFilter, KEY) {
         "places.formattedAddress", "places.shortFormattedAddress",
         "places.delivery", "places.dineIn", "places.reservable", "places.takeout",
         "places.websiteUri", "places.nationalPhoneNumber",
+        // Card tags (Open now / Patio / Vegetarian OK). Same billing tier as the
+        // delivery/dineIn/reservable/takeout fields already requested above.
+        "places.currentOpeningHours", "places.outdoorSeating", "places.servesVegetarianFood",
       ].join(","),
     },
     reqBody
@@ -441,6 +444,9 @@ function formatNewPlace(place, searchLat, searchLng, KEY) {
     reservable:  place.reservable ?? null,
     dineIn:      place.dineIn     ?? null,
     takeout:     place.takeout    ?? null,
+    openNow:     place.currentOpeningHours?.openNow ?? null,
+    outdoorSeating: place.outdoorSeating        ?? null,
+    vegetarian:  place.servesVegetarianFood     ?? null,
   };
 }
 
@@ -477,6 +483,9 @@ function formatLegacyPlace(place, searchLat, searchLng, KEY) {
     reservable:  null,
     dineIn:      null,
     takeout:     null,
+    openNow:     place.opening_hours?.open_now ?? null,
+    outdoorSeating: null,
+    vegetarian:  null,
   };
 }
 
